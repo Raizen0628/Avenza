@@ -19,13 +19,13 @@ const DEF = {
 };
 const S = { };
 const $ = id => document.getElementById(id);
-const cleanSampleLabel = text => (text || "").replace(/\s*\(Sample data\)\s*/gi, "").trim();
-const sponsorText = provider => provider?.trim().toLowerCase() === "sample sponsor" ? "SM Foundation, Inc." : provider;
 const TITLES = { announcements: "Announcements", home: "Home", profile: "Profile", apply: "Apply for Exam", browse: "Browse Scholarships", scholarship: "Scholarship" };
 let page = "home";
 
 const ICON = Object.fromEntries(Object.keys(TITLES).map(k => [k, icon(k)]));
-const navHtml = () => Object.entries(TITLES).map(([k, v]) => `<button data-p="${k}"><span class="ic">${ICON[k]}</span>${v}</button>`).join("");
+/* Profile lives in the account dropdown (top right), not in the sidebar. */
+const SHORT = { announcements: "News", home: "Home", apply: "Exam", browse: "Browse", scholarship: "Program" }; /* labels for the phone tab bar */
+const navHtml = () => Object.entries(TITLES).filter(([k]) => k !== "profile").map(([k, v]) => `<button data-p="${k}"><span class="ic">${ICON[k]}</span><span class="full">${v}</span><span class="short">${SHORT[k] || v}</span></button>`).join("");
 $("nav").innerHTML = navHtml();
 
 onAuthStateChanged(auth, async u => {
@@ -124,7 +124,7 @@ async function popups() {
 
 const setAvatar = () => {
   const av = document.querySelector(".top .avatar");
-  if (av && S.photoUrl && !av.dataset.p) { av.dataset.p = "1"; av.textContent = ""; av.style.cssText += `;background:center/cover url("${S.photoUrl}")`; }
+  if (av && S.photoUrl && !av.dataset.photo) { av.dataset.photo = "1"; av.textContent = ""; av.style.cssText += `;background:center/cover url("${S.photoUrl}")`; }
 };
 { const box = document.querySelector(".user"); if (box) new MutationObserver(setAvatar).observe(box, { childList: true }); }
 const allDocs = st => docsList().length && docsList().every((_, i) => st.includes(S.docs["d" + i]?.status));
@@ -157,12 +157,12 @@ const pages = {
   },
   scholarship() {
     return `<section class="card"><div class="head"><h2>SM Foundation College Scholarship Program</h2></div>${NOTE}</section>
-    <div class="grid2"><section class="card"><div class="head"><h2>How to apply</h2></div><p style="font-size:.85rem;line-height:1.7">${esc(S.set.instructions)}</p></section>
-    <section class="card"><div class="head"><h2>Deadlines</h2></div><p style="font-size:.85rem;line-height:1.7">${esc(S.set.deadlines)}</p></section></div>
     <div class="grid2"><section class="card"><div class="head"><h2>Benefits</h2></div>${list(S.set.benefits)}</section>
     <section class="card"><div class="head"><h2>Priority courses</h2></div>${list(S.set.courses)}</section>
     <section class="card"><div class="head"><h2>Basic qualifications</h2></div>${list(S.set.quals)}</section>
-    <section class="card"><div class="head"><h2>Required documents</h2></div>${list(docsList())}<p class="note">Admin-confirmed list; opens only after you pass the exam.</p></section></div>`;
+    <section class="card"><div class="head"><h2>Required documents</h2></div>${list(docsList())}<p class="note">Admin-confirmed list; opens only after you pass the exam.</p></section></div>
+    <div class="grid2"><section class="card"><div class="head"><h2>How to apply</h2></div><p style="font-size:.85rem;line-height:1.7">${esc(S.set.instructions)}</p></section>
+    <section class="card"><div class="head"><h2>Deadlines</h2></div><p style="font-size:.85rem;line-height:1.7">${esc(S.set.deadlines)}</p></section></div>`;
   },
   browse() {
     const list = S.schos.filter(s => isOpen(s) || S.sapps[s.id]);
@@ -170,10 +170,9 @@ const pages = {
       `<section class="card"><div class="tools"><input id="sq" type="search" placeholder="Search scholarships" aria-label="Search scholarships"><select id="sf" aria-label="Filter"><option value="all">All</option><option value="open">Open only</option><option value="ok">I qualify</option></select></div><p class="empty" id="snone" hidden>No scholarships match your search.</p></section>` +
       (list.length ? list.map(s => {
         const m = S.sapps[s.id], open = isOpen(s);
-        const sponsor = sponsorText(s.provider);
         const mine = S.prof.gwaVerified ? coverage(s, S.prof.gwa) : 0;
-        return `<section class="card sch" data-q="${esc((cleanSampleLabel(s.name) + " " + sponsor + " " + s.description).toLowerCase())}" data-open="${open ? 1 : 0}" data-ok="${mine ? 1 : 0}"><div class="head"><h2><span class="hico">${icon("scholarship", 20)}</span>${esc(cleanSampleLabel(s.name))}</h2>${m ? tag(cap(m.status)) : tag(open ? "Open" : "Closed")}</div>
-        <small>${esc(sponsor)}</small><p style="font-size:.85rem;line-height:1.7">${esc(s.description)}</p>
+        return `<section class="card sch" data-q="${esc((s.name + " " + s.provider + " " + s.description).toLowerCase())}" data-open="${open ? 1 : 0}" data-ok="${mine ? 1 : 0}"><div class="head"><h2><span class="hico">${icon("scholarship", 20)}</span>${esc(s.name)}</h2>${m ? tag(cap(m.status)) : tag(open ? "Open" : "Closed")}</div>
+        <small>${esc(s.provider)}</small><p style="font-size:.85rem;line-height:1.7">${esc(s.description)}</p>
         <div class="row"><div><b>Requirements</b><small>${esc(reqText(s))}</small></div></div>
         <div class="row"><div><b>Your coverage</b><small>${S.prof.gwaVerified ? esc(coverText(mine)) + " (based on your verified GWA of " + esc(S.prof.gwa) + "%)" : "Shown after your GWA is verified"}</small></div></div>
         <div class="row"><div><b>Deadline</b><small>${s.deadline ? esc(s.deadline) : "No deadline"}${s.slots ? " · " + s.slots + " slots" : ""}</small></div></div>
@@ -240,39 +239,8 @@ function render() {
   setAvatar();
 }
 const go = p => { page = p; render(); scrollTo(0, 0); };
+document.addEventListener("avz:go", e => { if (TITLES[e.detail]) go(e.detail); });
 const reload = async () => { await load(); render(); };
-
-const userMenu = document.getElementById("userMenu");
-const userMenuWrap = userMenu?.closest(".user-menu");
-if (userMenu && userMenuWrap) {
-  userMenu.addEventListener("click", e => {
-    e.stopPropagation();
-    const open = userMenuWrap.classList.toggle("open");
-    userMenu.setAttribute("aria-expanded", open ? "true" : "false");
-  });
-  document.addEventListener("click", e => {
-    if (!userMenuWrap.contains(e.target)) {
-      userMenuWrap.classList.remove("open");
-      userMenu.setAttribute("aria-expanded", "false");
-    }
-  });
-  document.addEventListener("keydown", e => {
-    if (e.key === "Escape") {
-      userMenuWrap.classList.remove("open");
-      userMenu.setAttribute("aria-expanded", "false");
-      userMenu.focus();
-    }
-  });
-  document.querySelectorAll("[data-user-action]").forEach(button => {
-    button.addEventListener("click", async e => {
-      const action = e.currentTarget.dataset.userAction;
-      userMenuWrap.classList.remove("open");
-      userMenu.setAttribute("aria-expanded", "false");
-      if (action === "profile") go("profile");
-      if (action === "about") await ask("About Avenza", [], "Close", `<p>Avenza helps students track scholarship applications, examination schedules, required documents, and announcements.</p>`);
-    });
-  });
-}
 
 const filterCards = () => {
   const q = ($("sq")?.value || "").toLowerCase().trim(), f = $("sf")?.value || "all"; let n = 0;
@@ -418,7 +386,7 @@ document.addEventListener("change", async e => {
     await uploadPrivate(path, file);
     await updateDoc(doc(db, "users", S.u.uid), { photoPath: path });
     aud({ action: "profile.photo_changed", targetType: "user", targetId: S.u.uid, summary: "Changed profile photo" });
-    document.querySelector(".top .avatar")?.removeAttribute("data-p");
+    document.querySelector(".top .avatar")?.removeAttribute("data-photo");
     await reload(); toast("Photo updated.");
   } catch (err) { console.error(err); toast("Failed: " + (err.code || err.message)); }
 });

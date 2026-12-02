@@ -62,16 +62,24 @@ const nm = a => `<b>${esc(a.name)}</b><br><small>${esc(a.appId)}${(a.examAttempt
 
 let docUser = null; /* applicant whose documents are open in Document Verification */
 
+const enrOf = id => (S.enr || []).find(x => x.id === id);
+
 function docDetail(id) {
-  const a = S.apps.find(x => x.id === id) || { name: id, appId: "" }, ds = dstat(id);
+  const e = enrOf(id), a = S.apps.find(x => x.id === id) || { name: e?.form?.name || id, appId: "" }, ds = dstat(id);
   const ok = ds.filter(d => d.status === "approved").length;
+  const enrollment = e ? card("Enrollment documents", `<p class="note">Uploaded with the enrollment form. They are approved or declined together with the student's details.</p>`
+    + table(["Document", "Status"], (e.files || []).map(x => [
+        `<a href="#" data-file="${esc(x.path || "")}" data-doc="${esc(e.id)}">${esc(x.label)}</a><br><small>${esc(x.name)}</small>`,
+        tag(cap(e.status)) + (e.reason ? `<br><small>${esc(e.reason)}</small>` : "")]))
+    + `<p>${btn("enrview", e.id, e.status === "pending" ? "Review enrollment" : "View enrollment", e.status === "pending" ? "" : "alt")}</p>`) : "";
   return `<p>${btn("dback", "", "← Back to applicants", "alt")}</p>` +
-    card(`${esc(a.name)} <small>${esc(a.appId)}</small>`, `<p class="note">${ok} of ${ds.length} documents approved.</p>` +
+    `<h2 class="who">${esc(a.name)} <small>${esc(a.appId)}</small></h2>` + enrollment +
+    card("Exam documents", ds.length ? `<p class="note">${ok} of ${ds.length} documents approved.</p>` +
       table(["Document", "Status", "Actions"], ds.map(d => [
         `<a href="#" data-file="${esc(d.path || "")}" data-url="${esc(d.url || "")}" data-doc="${esc(d.id)}">${esc(d.name)}</a><br><small>${esc(d.fileName)}</small>`,
         tag(d.status === "correction" ? "Correction" : d.status[0].toUpperCase() + d.status.slice(1)) + (d.reason ? `<br><small>${esc(d.reason)}</small>` : ""),
         d.status === "submitted" ? btn("dok", d.id, "Approve") + btn("dfix", d.id, "Request correction", "bad") : ""
-      ])));
+      ])) : `<p class="note">No exam documents yet. Students upload them after they pass the exam.</p>`);
 }
 
 const pages = {
@@ -101,7 +109,7 @@ const pages = {
   schos() {
     const used = s => S.sapps.filter(a => a.schoId === s.id && a.status === "approved").length;
     return `<p><button class="btn" data-a="newsch">+ New scholarship</button> <button class="btn alt" data-a="sample">Add sample scholarships</button></p>` + card("Scholarships", table(["Scholarship", "Requirements", "Deadline · Slots", "Status", "Actions"],
-      S.schos.map(s => [`<b>${esc(s.name)}</b><br><small>${esc(sponsorText(s.provider))}</small>`, esc(reqText(s)), `${esc(s.deadline || "No deadline")}${s.slots ? ` · ${used(s)} / ${s.slots} filled` : ""}`, tag(s.status === "open" ? "Open" : "Closed"), btn("editsch", s.id, "Edit", "alt") + btn("togsch", s.id, s.status === "open" ? "Close" : "Open")])));
+      S.schos.map(s => [`<b>${esc(s.name)}</b><br><small>${esc(s.provider)}</small>`, esc(reqText(s)), `${esc(s.deadline || "No deadline")}${s.slots ? ` · ${used(s)} / ${s.slots} filled` : ""}`, tag(s.status === "open" ? "Open" : "Closed"), btn("editsch", s.id, "Edit", "alt") + btn("togsch", s.id, s.status === "open" ? "Close" : "Open")])));
   },
   sapps() {
     return card("Scholarship applications", table(["Applicant", "Scholarship", "GWA · Income · Course", "Auto-check", "Status", "Actions"],
@@ -139,17 +147,19 @@ const pages = {
   },
   docs() {
     if (docUser) return docDetail(docUser);
-    const pending = id => dstat(id).filter(d => d.status === "submitted").length;
-    const ids = [...new Set(S.docs.map(d => d.uid))].sort((x, y) => pending(y) - pending(x));
-    return card("Applicants with submitted documents", table(["Applicant", "Approved", "Status", "Action"], ids.map(id => {
-      const a = S.apps.find(x => x.id === id) || { name: id, appId: "" }, ds = dstat(id);
+    const pending = id => dstat(id).filter(d => d.status === "submitted").length + (enrOf(id)?.status === "pending" ? 1 : 0);
+    const ids = [...new Set([...S.docs.map(d => d.uid), ...S.enr.map(e => e.id)])].sort((x, y) => pending(y) - pending(x));
+    return card("Applicants with submitted documents", table(["Applicant", "Documents", "Status", "Action"], ids.map(id => {
+      const e = enrOf(id), a = S.apps.find(x => x.id === id) || { name: e?.form?.name || id, appId: "" }, ds = dstat(id);
       const n = st => ds.filter(d => d.status === st).length, p = pending(id);
       const tg = p ? tag("Submitted") + `<br><small>${p} to review</small>`
         : n("correction") ? tag("Correction") + `<br><small>Waiting for resubmission</small>`
         : n("rejected") ? tag("Rejected")
+        : e?.status === "declined" ? tag("Declined")
         : tag("Approved");
-      return [nm(a), `${n("approved")} / ${ds.length}`, tg, btn("dview", id, "View documents")];
-    }), ["Submitted", "Correction", "Rejected", "Approved"]));
+      const cell = (e ? `Enrollment: ${esc(cap(e.status))}<br>` : "") + (ds.length ? `Exam documents: ${n("approved")} / ${ds.length}` : `<small>No exam documents yet</small>`);
+      return [nm(a), cell, tg, btn("dview", id, "View documents")];
+    }), ["Submitted", "Correction", "Rejected", "Declined", "Approved"]));
   },
   ann() {
     return `<p><button class="btn" data-a="newann">+ New announcement</button></p>` + card("Announcements", table(["Title", "Date", "Status", "Actions"], S.ann.map(n => [`<b>${esc(n.title)}</b><br><small>${esc(n.body)}</small>`, when(n.ts), tag(n.status === "published" ? "Published" : "Archived"), btn("editann", n.id, "Edit", "alt") + btn("togann", n.id, n.status === "published" ? "Archive" : "Publish")])));
@@ -361,16 +371,6 @@ document.addEventListener("click", async e => {
   if (k === "dok" && await ask("Are you sure you want to approve this document?", [], "Yes, approve")) docAct(id, "approved", "", "Document approved: {n}.");
   if (k === "dfix") { const r = await ask("Request correction", [{ k: "r", label: "Reason (required)", area: 1, req: 1 }], "Continue"); if (r && await ask("Are you sure you want to request a correction?", [], "Yes, send", `<p class="note warn">The student will see: ${esc(r.r.trim())}</p>`)) docAct(id, "correction", r.r.trim(), "Correction requested for {n}."); }
   if (k === "hist") ask("History · " + A.name, [], "", `<ul class="plain">${[...A.history].reverse().map(h => `<li>${esc(h.text)}<br><small>${new Date(h.t).toLocaleString()} · ${esc(h.by)}</small></li>`).join("")}</ul>`);
-  if (k === "sample") {
-    if (!await ask("Are you sure you want to add sample scholarships?", [], "Yes, add", `<p class="note">Adds 7 example scholarships so the Browse page has content. They are labelled as samples and you can close or edit them any time.</p>`)) return;
-    const S7 = [["Academic Excellence Scholarship", "Rewards consistently high grades across all subjects."], ["Community Leaders Grant", "For students active in school or barangay organizations."], ["STEM Future Scholarship", "Supports students aiming for science, technology, engineering or math."], ["Arts and Culture Grant", "For students in the arts, music, writing or design."], ["First-Generation Student Aid", "For students who are the first in their family to attend college."], ["Public Service Scholarship", "For students who plan to work in government or non-profit service."], ["Athlete Scholar Grant", "For student-athletes who balance sports and academics."]];
-    try {
-      const batch = writeBatch(db);
-      S7.forEach(([name, description], i) => batch.set(doc(collection(db, "scholarships")), { name, provider: "Sample sponsor", description: description + " (Sample data)", minGwa: 80, tiers: { t25: 80, t50: 85, t75: 90, t100: 95 }, maxIncome: [0, 300000, 0, 0, 250000, 0, 0][i], courses: [], slots: 10, deadline: "", status: "open", createdAt: serverTimestamp() }));
-      await batch.commit(); aud("scholarship.samples_added", "scholarship", "samples", "Added 7 sample scholarships"); await load(); toast("Sample scholarships added.");
-    } catch (er) { toast("Failed: " + (er.code || er.message)); }
-    return;
-  }
   if (k === "newsch" || k === "editsch") {
     const s = S.schos.find(x => x.id === id) || {};
     const r = await ask(s.id ? "Edit scholarship" : "New scholarship", [
