@@ -20,6 +20,8 @@ const FAQ = [
     a: () => "On the login page, type your email and click Forgot password. A reset link is sent to your email." },
   { q: "How does the authenticator code work?", k: ["authenticator", "2fa", "code", "otp", "two-step", "verification", "6-digit"],
     a: () => "Each time you log in you enter a 6-digit code from your authenticator app (such as Google Authenticator). If you lose your phone, contact an admin." },
+  { q: "How will I know my payout was sent?", k: ["payout", "money", "paid", "pay", "gcash", "bank", "allowance", "received", "receive", "release"],
+    a: () => "When an admin sends your payout you get a notification and an email. It also shows under Your payouts on the Home page, with the amount, method and reference number. Press Confirm received once the money arrives." },
   { q: "Who can see my documents?", k: ["privacy", "private", "safe", "secure", "who", "see", "data", "protected"],
     a: () => "Only you and the admins who review them. Files are stored privately and opened with short-lived links. Passwords are handled and hashed by Firebase Authentication, so Avenza never sees them." }
 ];

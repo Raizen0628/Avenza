@@ -65,3 +65,5 @@ export const reqText = s => [
 ].filter(Boolean).join(" · ");
 
 export const isOpen = s => s.status === "open" && (!s.deadline || new Date(s.deadline + "T23:59:59") >= new Date());
+/* Philippine peso, always two decimals */
+export const peso = n => "₱" + (+n || 0).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });

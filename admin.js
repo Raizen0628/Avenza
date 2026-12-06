@@ -1,5 +1,5 @@
 import { auth, db } from "./firebase-config.js";
-import { esc, tag, when, toast, ask, entry, cap, meets, reqText, tiersOf, coverage, coverText } from "./core.js";
+import { esc, tag, when, toast, ask, entry, cap, peso, meets, reqText, tiersOf, coverage, coverText } from "./core.js";
 import { stageAudit, logAudit } from "./audit.js";
 import { signedUrl } from "./files.js";
 import { icon } from "./icons.js";
@@ -22,7 +22,7 @@ async function mailIt(to, text) {
 
 const $ = id => document.getElementById(id);
 const S = {};
-const TITLES = { enroll: "Enrollment Review", changes: "Profile Changes", apps: "Examination Applications", sched: "Exam Scheduling", res: "Exam Results", docs: "Document Verification", schos: "Scholarships", sapps: "Scholarship Applications", sch: "Program Information", ann: "Announcements", people: "Applicant Management", audit: "Audit Log" };
+const TITLES = { enroll: "Enrollment Review", changes: "Profile Changes", apps: "Examination Applications", sched: "Exam Scheduling", res: "Exam Results", docs: "Document Verification", schos: "Scholarships", sapps: "Scholarship Applications", payouts: "Payouts", sch: "Program Information", ann: "Announcements", people: "Applicant Management", audit: "Audit Log" };
 let page = "enroll";
 const ICON = Object.fromEntries(Object.keys(TITLES).map(k => [k, icon(k)]));
 const pend = k => k === "changes" && S.chg ? S.chg.filter(c => c.status === "pending").length : k === "enroll" && S.enr ? S.enr.filter(e => e.status === "pending").length : k === "apps" && S.apps ? S.apps.filter(a => a.exam.status === "pending").length : k === "sapps" && S.sapps ? S.sapps.filter(a => a.status === "pending").length : 0;
@@ -36,6 +36,8 @@ async function load() {
     const rows = async c => (await getDocs(collection(db, c))).docs.map(d => ({ id: d.id, ...d.data() }));
     S.apps = await rows("applications"); S.docs = await rows("documents"); S.ann = await rows("announcements");
     S.schos = await rows("scholarships"); S.sapps = await rows("scholarshipApps");
+    try { S.pay = await rows("payouts"); S.pay.sort((x, y) => (y.sentAt?.seconds || 0) - (x.sentAt?.seconds || 0)); }
+    catch (e) { console.warn("Payouts not loaded:", e.code || e.message); S.pay = []; }
     S.chg = await rows("changeRequests"); S.chg.sort((x, y) => (y.createdAt?.seconds || 0) - (x.createdAt?.seconds || 0));
     S.enr = await rows("enrollments"); S.enr.sort((x, y) => (y.submittedAt?.seconds || 0) - (x.submittedAt?.seconds || 0));
     S.sapps.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
@@ -57,7 +59,6 @@ function table(cols, rows, statuses) {
 }
 const btn = (act, id, label, cls = "") => `<button class="sm ${cls}" data-a="${act}" data-id="${id}">${label}</button>`;
 const card = (h, body) => `<section class="card"><div class="head"><h2>${h}</h2></div>${body}</section>`;
-const sponsorText = provider => provider?.trim().toLowerCase() === "sample sponsor" ? "SM Foundation, Inc." : provider;
 const nm = a => `<b>${esc(a.name)}</b><br><small>${esc(a.appId)}${(a.examAttempt || 1) > 1 ? " · exam attempt " + a.examAttempt : ""}</small>`;
 
 let docUser = null; /* applicant whose documents are open in Document Verification */
@@ -108,7 +109,7 @@ const pages = {
   },
   schos() {
     const used = s => S.sapps.filter(a => a.schoId === s.id && a.status === "approved").length;
-    return `<p><button class="btn" data-a="newsch">+ New scholarship</button> <button class="btn alt" data-a="sample">Add sample scholarships</button></p>` + card("Scholarships", table(["Scholarship", "Requirements", "Deadline · Slots", "Status", "Actions"],
+    return `<p><button class="btn" data-a="newsch">+ New scholarship</button></p>` + card("Scholarships", table(["Scholarship", "Requirements", "Deadline · Slots", "Status", "Actions"],
       S.schos.map(s => [`<b>${esc(s.name)}</b><br><small>${esc(s.provider)}</small>`, esc(reqText(s)), `${esc(s.deadline || "No deadline")}${s.slots ? ` · ${used(s)} / ${s.slots} filled` : ""}`, tag(s.status === "open" ? "Open" : "Closed"), btn("editsch", s.id, "Edit", "alt") + btn("togsch", s.id, s.status === "open" ? "Close" : "Open")])));
   },
   sapps() {
@@ -118,8 +119,18 @@ const pages = {
         return [`<b>${esc(a.name)}</b><br><small>${esc(a.email)}</small>`, esc(a.schoName), `${esc(a.form.gwa)}% · ₱${(+a.form.income).toLocaleString()}<br><small>${esc(a.form.course)} · ${esc(coverText(a.form.coverage ?? (s ? coverage(s, a.form.gwa) : 0)))}</small>`,
           miss.length ? tag("Not qualified") + `<br><small>${esc(miss.join("; "))}</small>` : tag("Qualified"),
           tag(cap(a.status)) + (a.reason ? `<br><small>${esc(a.reason)}</small>` : ""),
-          a.status === "pending" ? btn("sok", a.id, "Approve") + btn("sno", a.id, "Reject", "bad") : ""];
+          a.status === "pending" ? btn("sok", a.id, "Approve") + btn("sno", a.id, "Reject", "bad")
+            : a.status === "approved" ? btn("payout", a.id, "Send payout") + (paidOf(a.id) ? `<br><small>${esc(peso(paidOf(a.id)))} sent</small>` : "") : ""];
       }), ["Pending", "Approved", "Rejected"]));
+  },
+  payouts() {
+    const L = S.pay || [], total = L.reduce((n, p) => n + (+p.amount || 0), 0), c = t => L.filter(p => p.status === t).length;
+    const n = (l, v, col) => `<div class="stat" style="--c:${col}"><small>${l}</small><b>${v}</b></div>`;
+    return `<section class="stats">${n("Total sent", esc(peso(total)), "var(--brand2)")}${n("Payouts", L.length, "var(--ok)")}${n("Awaiting confirmation", c("sent"), "var(--wait)")}${n("Received", c("received"), "var(--ok)")}</section>`
+      + `<p><button class="btn alt" data-a="paycsv">Export CSV</button></p>`
+      + card("Payouts", `<p class="note">To send a payout, open Scholarship Applications and press Send payout on an approved application. Avenza records and announces the payout. It does not move money itself.</p>`
+        + table(["Student", "Scholarship", "Amount", "Method · Reference", "Sent", "Status"], L.map(p => [`<b>${esc(p.name)}</b><br><small>${esc(p.email)}</small>`, esc(p.schoName), `<b>${esc(peso(p.amount))}</b>`,
+          `${esc(p.method)}<br><small>Ref ${esc(p.ref)}${p.note ? " · " + esc(p.note) : ""}</small>`, `${esc(when(p.sentAt))}<br><small>by ${esc(p.sentBy)}</small>`, tag(cap(p.status))]), ["Sent", "Received"]));
   },
   sch() {
     const s = S.set, v = (k, d) => (s[k] || d || []);
@@ -170,6 +181,7 @@ const pages = {
 };
 
 /* ---------- audit + review helpers ---------- */
+const paidOf = id => (S.pay || []).filter(p => p.appId === id).reduce((n, p) => n + (+p.amount || 0), 0);
 const ENROLL_MAX = 3; /* keep in sync with enroll.js and firestore.rules */
 const aud = (action, targetType, targetId, summary, o = {}) =>
   logAudit({ action, targetType, targetId, summary, role: "admin", ...o }).catch(e => console.warn("Audit not written:", e));
@@ -191,6 +203,42 @@ function exportAudit() {
   a.href = URL.createObjectURL(new Blob(["\ufeff" + rows.map(r => r.map(q).join(",")).join("\n")], { type: "text/csv" }));
   a.download = "avenza-audit-" + new Date().toISOString().slice(0, 10) + ".csv"; a.click(); URL.revokeObjectURL(a.href);
   aud("audit.exported", "auditLog", "csv", `Exported ${(S.audit || []).length} entries`);
+}
+
+/* Payout: the admin records money already sent. The student gets a notification and an email. */
+async function sendPayout(appId) {
+  const x = S.sapps.find(v => v.id === appId);
+  if (!x || x.status !== "approved") { toast("Only approved applications can receive a payout."); return; }
+  const prior = (S.pay || []).filter(p => p.appId === appId);
+  const r = await ask("Send payout to " + x.name, [], "Review", `<p class="note">Use this after you have already sent the money (GCash, bank, cash or check). Avenza does not transfer money itself. It records the payout and tells the student.</p>
+    ${prior.length ? `<p class="note warn">${esc(peso(paidOf(appId)))} was already sent for this application (${prior.length} payout${prior.length === 1 ? "" : "s"}).</p>` : ""}
+    <label>Amount (₱)<input name="amount" type="number" min="1" max="1000000" step="0.01" required></label>
+    <label>How it was sent<select name="method" required><option>GCash</option><option>Bank transfer</option><option>Cash pickup</option><option>Check</option></select></label>
+    <label>Reference number<input name="ref" maxlength="60" required></label>
+    <label>Note (optional)<textarea name="note" rows="2" maxlength="200"></textarea></label>`);
+  if (!r) return;
+  const amount = Math.round(parseFloat(r.amount) * 100) / 100, ref = String(r.ref).trim(), note = String(r.note || "").trim(), method = r.method;
+  if (!(amount > 0 && amount <= 1000000)) { toast("Enter an amount between ₱1 and ₱1,000,000."); return; }
+  if (!ref) { toast("Enter the reference number."); return; }
+  if (!await ask("Are you sure you want to send this payout?", [], "Yes, send", `<dl class="sum"><dt>Student</dt><dd>${esc(x.name)}</dd><dt>Scholarship</dt><dd>${esc(x.schoName)}</dd><dt>Amount</dt><dd><b>${esc(peso(amount))}</b></dd><dt>Method</dt><dd>${esc(method)}</dd><dt>Reference</dt><dd>${esc(ref)}</dd></dl>
+    <p class="note warn">${esc(x.name)} is notified and emailed right away. A payout cannot be edited afterwards.</p>`)) return;
+  const now = serverTimestamp(), batch = writeBatch(db), ref0 = doc(collection(db, "payouts"));
+  const msg = `Good news! Your scholarship payout of ${peso(amount)} has been sent via ${method} (reference ${ref}). Please check it and press Confirm received in Avenza once it arrives.`;
+  batch.set(ref0, { uid: x.uid, email: x.email, name: x.name, appId, schoId: x.schoId, schoName: x.schoName, amount, method, ref, note, status: "sent", sentBy: S.u.email, sentByUid: S.u.uid, sentAt: now });
+  batch.set(doc(collection(db, "notifications")), { uid: x.uid, text: msg, ts: now });
+  stageAudit(batch, { action: "payout.sent", targetType: "payout", targetId: ref0.id, summary: `${x.name}: ${peso(amount)} via ${method} (ref ${ref})`.slice(0, 300), after: { amount, method, ref }, role: "admin" });
+  try { await batch.commit(); mailIt(x.email, msg); await load(); toast("Payout recorded. The student was notified."); }
+  catch (er) { console.error(er); toast("Failed: " + (er.code || er.message) + ". Nothing was saved."); }
+}
+
+function exportPayouts() {
+  const q = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const rows = [["Sent", "Student", "Email", "Scholarship", "Amount", "Method", "Reference", "Note", "Status", "Sent by"], ...(S.pay || []).map(p =>
+    [p.sentAt?.seconds ? new Date(p.sentAt.seconds * 1000).toISOString() : "", p.name, p.email, p.schoName, p.amount, p.method, p.ref, p.note, p.status, p.sentBy])];
+  const el = document.createElement("a");
+  el.href = URL.createObjectURL(new Blob(["\ufeff" + rows.map(r => r.map(q).join(",")).join("\n")], { type: "text/csv" }));
+  el.download = "avenza-payouts-" + new Date().toISOString().slice(0, 10) + ".csv"; el.click(); URL.revokeObjectURL(el.href);
+  aud("payouts.exported", "payout", "csv", `Exported ${(S.pay || []).length} payouts`);
 }
 
 /* Enrollment review: details and ID documents side by side, then approve or decline. */
@@ -361,6 +409,8 @@ document.addEventListener("click", async e => {
   if (k === "dview") { docUser = id; render(); scrollTo(0, 0); return; }
   if (k === "dback") { docUser = null; render(); return; }
   if (k === "enrview") { reviewEnroll(id); return; }
+  if (k === "payout") { sendPayout(id); return; }
+  if (k === "paycsv") { exportPayouts(); return; }
   if (k === "chgview") { reviewChange(id); return; }
   if (k === "auditcsv") { exportAudit(); return; }
   if (k === "approve" && await ask("Are you sure you want to approve this application?", [], "Yes, approve")) act(id, { "exam.status": "approved", "exam.reason": "" }, "Exam application approved", "Your examination application was approved. Your schedule will be posted soon.");
@@ -375,7 +425,7 @@ document.addEventListener("click", async e => {
     const s = S.schos.find(x => x.id === id) || {};
     const r = await ask(s.id ? "Edit scholarship" : "New scholarship", [
       { k: "name", label: "Scholarship name", v: s.name, req: 1 },
-      { k: "provider", label: "Provider / sponsor", v: sponsorText(s.provider) },
+      { k: "provider", label: "Provider / sponsor", v: s.provider },
       { k: "description", label: "Description", v: s.description, area: 1, req: 1 },
       { k: "t25", label: "Minimum GWA for 25% (financial assistance)", type: "number", v: tiersOf(s).t25, req: 1 },
       { k: "t50", label: "Minimum GWA for 50% (half scholarship)", type: "number", v: tiersOf(s).t50, req: 1 },

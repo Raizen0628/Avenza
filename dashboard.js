@@ -3,7 +3,7 @@ import { checkFile, uploadPrivate, extOf, signedUrl } from "./files.js";
 import { mountChat } from "./chatbot.js";
 import { logAudit } from "./audit.js";
 import { icon } from "./icons.js";
-import { esc, tag, when, toast, ask, entry, cap, reqText, isOpen, meets, coverage, coverText, tierText, tiersOf, TIER_NAME } from "./core.js";
+import { esc, tag, when, toast, ask, entry, cap, reqText, isOpen, peso, meets, coverage, coverText, tierText, tiersOf, TIER_NAME } from "./core.js";
 import { onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import { doc, getDoc, setDoc, updateDoc, addDoc, getDocs, collection, query, where, serverTimestamp, arrayUnion }
   from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
@@ -47,6 +47,9 @@ async function load() {
     try { S.photoUrl = await signedUrl(S.prof.photoPath); S.photoFor = S.prof.photoPath; } catch (e) { console.warn("Photo not loaded:", e.message); S.photoUrl = ""; }
   }
   S.chg = (await getDocs(query(collection(db, "changeRequests"), where("uid", "==", u.uid)))).docs.map(x => ({ id: x.id, ...x.data() })).sort((x, y) => (y.createdAt?.seconds || 0) - (x.createdAt?.seconds || 0));
+  try {
+    S.pay = (await getDocs(query(collection(db, "payouts"), where("uid", "==", u.uid)))).docs.map(x => ({ id: x.id, ...x.data() })).sort((x, y) => (y.sentAt?.seconds || 0) - (x.sentAt?.seconds || 0));
+  } catch (e) { console.warn("Payouts not loaded:", e.code || e.message); S.pay = []; }
   S.app = (await getDoc(doc(db, "applications", u.uid))).data() || null;
   S.schos = (await getDocs(collection(db, "scholarships"))).docs.map(d => ({ id: d.id, ...d.data() }));
   S.sapps = {};
@@ -77,6 +80,7 @@ const resultOut = () => a()?.result?.published ? a().result.status : null;
 /* Scholarship rules: pass the exam first, and only ONE scholarship per student.
    Any scholarship application that is not rejected counts (pending or approved). */
 const passedExam = () => resultOut() === "passed";
+const payCard = () => !(S.pay || []).length ? "" : `<section class="card"><div class="head"><h2>Your payouts</h2></div>${S.pay.map(p => `<div class="row"><div><b>${peso(p.amount)} · ${esc(p.method)}</b><small>${esc(p.schoName)} · Ref ${esc(p.ref)} · ${esc(when(p.sentAt))}${p.note ? " · " + esc(p.note) : ""}</small></div><div>${tag(cap(p.status))} ${p.status === "sent" ? `<button class="sm" data-got="${esc(p.id)}">Confirm received</button>` : ""}</div></div>`).join("")}</section>`;
 const activeSapp = () => Object.values(S.sapps).find(m => m.status !== "rejected");
 const chosenId = () => a()?.exam?.form?.schoId || "";
 const chosen = () => S.schos.find(x => x.id === chosenId());
@@ -118,6 +122,11 @@ async function popups() {
     mark("passed");
     await ask("Congratulations, you passed!", [], "", `<p class="note good">Your exam result is out. You can now upload your documents and apply for your scholarship.</p>`);
   }
+  const pn = (S.pay || [])[0];
+  if (pn && pn.status === "sent" && !seen["pay_" + pn.id]) {
+    mark("pay_" + pn.id);
+    await ask("Your payout was sent", [], "", `<p class="note good">${esc(peso(pn.amount))} was sent via ${esc(pn.method)}. Reference: ${esc(pn.ref)}.</p><p>Please press <b>Confirm received</b> on your Home page once the money arrives.</p>`);
+  }
   const l = S.ann[0];
   if (l) { const id = "a" + (l.ts?.seconds || l.title); if (!seen[id]) { mark(id); await ask(l.title, [], "", `<p>${esc(l.body)}</p><small>${esc(when(l.ts))}</small>`); } }
 }
@@ -153,7 +162,7 @@ const pages = {
       <div class="row"><div><b>Current stage</b><small>${esc(stage())}</small></div></div>
       <div class="row"><div><b>Application ID</b><small>${esc(A?.appId || "Not submitted yet")}</small></div></div>
       <p><button class="btn" data-p="apply">${A ? "View application status" : "Apply for exam"}</button></p></section>
-    <section class="card"><div class="head"><h2>Latest announcement</h2></div>${l ? `<b>${esc(l.title)}</b><p style="font-size:.85rem">${esc(l.body)}</p><small>${when(l.ts)}</small>` : `<p class="empty">No announcements yet.</p>`}</section></div>`;
+    <section class="card"><div class="head"><h2>Latest announcement</h2></div>${l ? `<b>${esc(l.title)}</b><p style="font-size:.85rem">${esc(l.body)}</p><small>${when(l.ts)}</small>` : `<p class="empty">No announcements yet.</p>`}</section></div>${payCard()}`;
   },
   scholarship() {
     return `<section class="card"><div class="head"><h2>SM Foundation College Scholarship Program</h2></div>${NOTE}</section>
@@ -438,5 +447,19 @@ document.addEventListener("click", async e => {
     aud({ action: "exam_app.resubmitted", targetType: "application", targetId: S.u.uid, summary: `Resubmitted exam application (attempt ${n + 1} of ${MAX_APP})`, before: { attempt: n }, after: { attempt: n + 1, scholarship: sch?.name || "" } });
     await notify(`Your exam application was sent again (attempt ${n + 1} of ${MAX_APP}) and is pending review.`);
     await reload(); toast("Application resubmitted.");
+  } catch (err) { console.error(err); toast("Failed: " + (err.code || err.message)); }
+});
+
+
+/* ---------- Payouts: the student confirms the money arrived ---------- */
+document.addEventListener("click", async e => {
+  const b = e.target.closest("[data-got]"); if (!b) return;
+  const p = (S.pay || []).find(x => x.id === b.dataset.got);
+  if (!p || p.status !== "sent") return;
+  if (!await ask("Are you sure you received this payout?", [], "Yes, I received it", `<dl class="sum"><dt>Amount</dt><dd>${esc(peso(p.amount))}</dd><dt>Method</dt><dd>${esc(p.method)}</dd><dt>Reference</dt><dd>${esc(p.ref)}</dd></dl><p class="note warn">Only confirm after the money is in your account or in your hands.</p>`)) return;
+  try {
+    await updateDoc(doc(db, "payouts", p.id), { status: "received", receivedAt: serverTimestamp() });
+    aud({ action: "payout.received", targetType: "payout", targetId: p.id, summary: `Confirmed payout of ${peso(p.amount)} received`, before: { status: "sent" }, after: { status: "received" } });
+    await reload(); toast("Thank you. Payout marked as received.");
   } catch (err) { console.error(err); toast("Failed: " + (err.code || err.message)); }
 });
