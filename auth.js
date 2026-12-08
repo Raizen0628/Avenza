@@ -257,6 +257,12 @@ async function doSignup() {
     return;
   }
 
+  var dp = document.getElementById("dp");
+  if (dp && !dp.checked) {
+    showErr("Please agree to the data privacy notice to continue.");
+    return;
+  }
+
   var credential =
     await createUserWithEmailAndPassword(auth, email, password);
 

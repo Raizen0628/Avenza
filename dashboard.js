@@ -3,7 +3,7 @@ import { checkFile, uploadPrivate, extOf, signedUrl } from "./files.js";
 import { mountChat } from "./chatbot.js";
 import { logAudit } from "./audit.js";
 import { icon } from "./icons.js";
-import { esc, tag, when, toast, ask, entry, cap, reqText, isOpen, slotsLeft, peso, meets, coverage, coverText, tierText, tiersOf, TIER_NAME } from "./core.js";
+import { esc, tag, when, toast, ask, entry, cap, reqText, isOpen, slotsLeft, levelText, durText, LEVELS, yearNo, syStart, curTerm, firstRenewalTerm, termLabel, coverFull, peso, meets, coverage, coverText, tierText, tiersOf, TIER_NAME } from "./core.js";
 import { onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import { doc, getDoc, setDoc, updateDoc, addDoc, getDocs, collection, query, where, serverTimestamp, arrayUnion, runTransaction }
   from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
@@ -54,6 +54,8 @@ async function load() {
   S.schos = (await getDocs(collection(db, "scholarships"))).docs.map(d => ({ id: d.id, ...d.data() }));
   S.sapps = {};
   (await getDocs(query(collection(db, "scholarshipApps"), where("uid", "==", u.uid)))).forEach(d => S.sapps[d.data().schoId] = d.data());
+  S.ren = {};
+  try { (await getDocs(query(collection(db, "renewals"), where("uid", "==", u.uid)))).forEach(d => { S.ren[d.id] = d.data(); }); } catch (e) { console.warn("Renewals not loaded:", e.code || e.message); }
   const st = await getDoc(doc(db, "settings", "scholarship"));
   S.set = { ...DEF, ...(st.exists() ? st.data() : {}) };
   const byTime = (a, b) => (b.ts?.seconds || 0) - (a.ts?.seconds || 0);
@@ -86,6 +88,7 @@ const timeLabel = t => { if (!t) return ""; const [h, m] = String(t).split(":");
 const minExamDate = () => { const d = new Date(); d.setDate(d.getDate() + 3); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
 const isWeekend = iso => { const d = new Date(iso + "T00:00:00").getDay(); return d === 0 || d === 6; };
 const SM_BRANCHES = ["SM City Lipa", "SM City Batangas", "SM City Calamba", "SM City Santa Rosa", "SM City San Pablo", "SM City Lucena", "SM City Dasmariñas", "SM City Bacoor", "SM City Trece Martires", "SM City Taytay", "SM City Sta. Mesa", "SM City Manila", "SM City North EDSA", "SM City Fairview", "SM City San Lazaro", "SM City Marikina", "SM City Masinag", "SM City Sucat", "SM City Bicutan", "SM City Southmall", "SM Megamall", "SM Mall of Asia", "SM Aura Premier", "SM City Valenzuela", "SM City Grand Central", "SM City San Mateo", "SM City Clark", "SM City Pampanga", "SM City Telabastagan", "SM City Baliwag", "SM City Tarlac", "SM City Cabanatuan", "SM City Olongapo Central", "SM City Rosales", "SM City Urdaneta Central", "SM City Baguio", "SM City Tuguegarao", "SM City Naga", "SM City Legazpi", "SM City Sorsogon", "SM City Iloilo", "SM City Bacolod", "SM City Cebu", "SM Seaside City Cebu", "SM City Consolacion", "SM City Tacloban", "SM City Davao", "SM Lanang Premier", "SM City General Santos", "SM City Cagayan de Oro", "SM CDO Downtown Premier", "SM City Butuan", "SM City Zamboanga", "SM City Puerto Princesa", "SM City Mindpro"];
+const levelFields = () => `<label>Current level<select name="level" required><option value="">Choose…</option>${Object.entries(LEVELS).map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("")}</select></label><label>How many years is your course? (not needed for Senior High School)<select name="courseYears"><option value="">Choose…</option>${[2, 3, 4, 5, 6].map(n => `<option value="${n}">${n} years</option>`).join("")}</select></label>`;
 const schedFields = (v = {}) => `<label>Exam location (choose or type any SM branch)<input name="examLocation" list="smBranches" placeholder="Example: SM City Lipa" value="${esc(v.examLocation || "")}" required autocomplete="off"><datalist id="smBranches">${SM_BRANCHES.map(b => `<option value="${esc(b)}"></option>`).join("")}</datalist></label>`
   + `<label>Exam date (Monday to Friday only)<input name="examDate" type="date" min="${minExamDate()}" value="${esc(v.examDate || "")}" required></label><label>Exam time<select name="examTime" required><option value="">Choose a time</option>${EXAM_TIMES.map(t => `<option value="${t}" ${v.examTime === t ? "selected" : ""}>${timeLabel(t)}</option>`).join("")}</select></label>`;
 const schedBad = f => !String(f.examLocation || "").trim() ? "Choose the SM branch where you will take the exam." : !/\bSM\b/i.test(f.examLocation) ? "The exam is held in an SM branch. Choose or type an SM branch." : !f.examDate || !f.examTime ? "Choose your exam date and time." : isWeekend(f.examDate) ? "The exam is not held on Saturday or Sunday. Choose a weekday." : f.examDate < minExamDate() ? "Choose a date at least 3 days from today." : "";
@@ -139,13 +142,31 @@ const reschedUi = A => {
 };
 document.addEventListener("input", e => { if (e.target.name === "examDate") e.target.setCustomValidity(e.target.value && isWeekend(e.target.value) ? "Saturday and Sunday are not available." : ""); });
 /* Submitted exam application: read-only. */
-const lockedCard = (A, f) => `<section class="card"><div class="head"><h2>Your exam application</h2>${tag("Locked")}</div><p class="note">Submitted details cannot be edited. To correct a detail, send a change request from your Profile.</p><dl class="sum"><dt>Name</dt><dd>${esc(A.name)}</dd><dt>School</dt><dd>${esc(f.school)}</dd><dt>Strand</dt><dd>${esc(f.strand)}</dd><dt>First-choice course</dt><dd>${esc(f.course)}</dd><dt>GWA</dt><dd>${esc(f.gwa)}%</dd><dt>Annual income</dt><dd>₱${(+f.income || 0).toLocaleString()}</dd><dt>Scholarship</dt><dd>${esc(f.schoName || "None chosen")}</dd><dt>Chosen exam schedule</dt><dd>${f.examDate ? esc(f.examDate) + " · " + esc(timeLabel(f.examTime)) : "-"}</dd><dt>Exam location</dt><dd>${esc(f.examLocation || "-")}</dd></dl></section>`;
+const lockedCard = (A, f) => `<section class="card"><div class="head"><h2>Your exam application</h2>${tag("Locked")}</div><p class="note">Submitted details cannot be edited. To correct a detail, send a change request from your Profile.</p><dl class="sum"><dt>Name</dt><dd>${esc(A.name)}</dd><dt>School</dt><dd>${esc(f.school)}</dd><dt>Strand</dt><dd>${esc(f.strand)}</dd><dt>First-choice course</dt><dd>${esc(f.course)}</dd><dt>Level</dt><dd>${esc(levelText(f) || "-")}</dd><dt>Scholarship coverage</dt><dd>${esc(durText(f) || "-")}</dd><dt>GWA</dt><dd>${esc(f.gwa)}%</dd><dt>Annual income</dt><dd>₱${(+f.income || 0).toLocaleString()}</dd><dt>Scholarship</dt><dd>${esc(f.schoName || "None chosen")}</dd><dt>Chosen exam schedule</dt><dd>${f.examDate ? esc(f.examDate) + " · " + esc(timeLabel(f.examTime)) : "-"}</dd><dt>Exam location</dt><dd>${esc(f.examLocation || "-")}</dd></dl></section>`;
 const resultOut = () => a()?.result?.published ? a().result.status : null;
 
 /* Scholarship rules: pass the exam first, and only ONE scholarship per student.
    Any scholarship application that is not rejected counts (pending or approved). */
 const passedExam = () => resultOut() === "passed";
 const payCard = () => !(S.pay || []).length ? "" : `<section class="card"><div class="head"><h2>Your payouts</h2></div>${S.pay.map(p => `<div class="row"><div><b>${peso(p.amount)} · ${esc(p.method)}</b><small>${esc(p.schoName)} · Ref ${esc(p.ref)} · ${esc(when(p.sentAt))}${p.note ? " · " + esc(p.note) : ""}</small></div><div>${tag(cap(p.status))} ${p.status === "sent" ? `<button class="sm" data-got="${esc(p.id)}">Confirm received</button>` : ""}</div></div>`).join("")}</section>`;
+/* ---------- Semester renewal for scholars ---------- */
+const RSTAT = { submitted: "Waiting for review", approved: "Renewed", probation: "Probation", ended: "Ended", returned: "Returned for correction" };
+const renewalCard = () => {
+  const sa = Object.values(S.sapps).find(m => ["approved", "ended", "completed"].includes(m.status));
+  if (!sa) return "";
+  if (sa.status === "completed") return `<section class="card"><div class="head"><h2>Scholarship</h2>${tag("Completed")}</div><p class="note good">You finished the course years covered by your scholarship. Congratulations!</p></section>`;
+  if (sa.status === "ended") return `<section class="card"><div class="head"><h2>Scholarship</h2>${tag("Ended")}</div><p class="note warn">Your scholarship has ended${sa.reason ? ": " + esc(sa.reason) : ""}. Please contact the scholarship office if you have questions.</p></section>`;
+  const first = firstRenewalTerm(S.app?.exam?.form, sa.createdAt?.seconds ? new Date(sa.createdAt.seconds * 1000) : null);
+  if (curTerm().id < first) return `<section class="card"><div class="head"><h2>Semester renewal</h2>${tag("Scholar")}</div><p class="note">Congratulations, you are a scholar. You do not need to renew yet. Your first renewal opens in the <b>${esc(termLabel(first))}</b>. Send your grade report then to keep your scholarship.</p></section>`;
+  const s = S.schos.find(x => x.id === sa.schoId), min = s ? tiersOf(s).t25 : 75, t = curTerm(), R = S.ren[sa.uid + "_" + t.id];
+  const hist = Object.values(S.ren).sort((x, y) => y.term.localeCompare(x.term));
+  return `<section class="card"><div class="head"><h2>Semester renewal</h2>${sa.probation ? tag("Probation") : tag("Scholar")}</div>
+    <p class="note">To keep your scholarship, send your grade report every semester. Your GWA must be at least <b>${min}%</b>.${sa.probation ? " You are on probation. If your GWA is below the minimum again, your scholarship ends." : " If it is lower, you go on probation for one semester."}</p>
+    <p><b>${esc(t.label)}</b>: ${R ? esc(RSTAT[R.status] || R.status) : "Not yet submitted"}</p>
+    ${R?.status === "returned" ? `<p class="note warn">${esc(R.note)}</p>` : ""}
+    ${!R || R.status === "returned" ? `<form class="fm" id="rf"><label>GWA from your grade report (%)<input name="gwa" type="number" step="0.01" min="60" max="100" required></label><label>Grade report (PDF, JPG or PNG, up to 5 MB)<input name="file" type="file" accept=".pdf,.jpg,.jpeg,.png" required></label><button class="btn" type="submit">Submit renewal</button></form>` : ""}
+    ${hist.length ? `<dl class="sum">${hist.map(r => `<dt>${esc(r.termLabel)}</dt><dd>${esc(RSTAT[r.status] || r.status)}${r.verifiedGwa ? " · GWA " + esc(r.verifiedGwa) + "%" : ""}</dd>`).join("")}</dl>` : ""}</section>`;
+};
 const activeSapp = () => Object.values(S.sapps).find(m => m.status !== "rejected");
 const chosenId = () => a()?.exam?.form?.schoId || "";
 const chosen = () => S.schos.find(x => x.id === chosenId());
@@ -200,7 +221,7 @@ async function popups() {
   const sch = activeSapp();
   if (sch && sch.status === "approved" && !seen["scholar_" + sch.schoId]) {
     mark("scholar_" + sch.schoId);
-    await ask("You are now a scholar!", [], "", `<p class="note good">You passed the exam and qualified for <b>${esc(sch.schoName)}</b> (${esc(coverText(sch.form?.coverage || 0))}). Your documents were verified.</p>`);
+    await ask("You are now a scholar!", [], "", `<p class="note good">You passed the exam and qualified for <b>${esc(sch.schoName)}</b> (${esc(coverFull(S.schos.find(x => x.id === sch.schoId), sch.form?.coverage || 0))}). Your documents were verified.</p>`);
   }
   const pn = (S.pay || [])[0];
   if (pn && pn.status === "sent" && !seen["pay_" + pn.id]) {
@@ -245,7 +266,7 @@ const pages = {
     <section class="card"><div class="head"><h2>Latest announcement</h2></div>${l ? `<b>${esc(l.title)}</b><p style="font-size:.85rem">${esc(l.body)}</p><small>${when(l.ts)}</small>` : `<p class="empty">No announcements yet.</p>`}</section></div>${payCard()}`;
   },
   scholarship() {
-    return `<section class="card"><div class="head"><h2>SM Foundation College Scholarship Program</h2></div>${NOTE}</section>
+    return renewalCard() + `<section class="card"><div class="head"><h2>SM Foundation College Scholarship Program</h2></div>${NOTE}</section>
     <div class="grid2"><section class="card"><div class="head"><h2>Benefits</h2></div>${list(S.set.benefits)}</section>
     <section class="card"><div class="head"><h2>Priority courses</h2></div>${list(S.set.courses)}</section>
     <section class="card"><div class="head"><h2>Basic qualifications</h2></div>${list(S.set.quals)}</section>
@@ -263,7 +284,7 @@ const pages = {
         return `<section class="card sch" data-q="${esc((s.name + " " + s.provider + " " + s.description).toLowerCase())}" data-open="${open ? 1 : 0}" data-ok="${mine ? 1 : 0}"><div class="head"><h2><span class="hico">${icon("scholarship", 20)}</span>${esc(s.name)}</h2>${m ? tag(cap(m.status)) : tag(open ? "Open" : "Closed")}</div>
         <small>${esc(s.provider)}</small><p style="font-size:.85rem;line-height:1.7">${esc(s.description)}</p>
         <div class="row"><div><b>Requirements</b><small>${esc(reqText(s))}</small></div></div>
-        <div class="row"><div><b>Your coverage</b><small>${S.prof.gwaVerified ? esc(coverText(mine)) + " (based on your verified GWA of " + esc(S.prof.gwa) + "%)" : "Shown after your GWA is verified"}</small></div></div>
+        <div class="row"><div><b>Your coverage</b><small>${S.prof.gwaVerified ? esc(coverFull(s, mine)) + " (based on your verified GWA of " + esc(S.prof.gwa) + "%)" : "Shown after your GWA is verified"}</small></div></div>
         <div class="row"><div><b>Deadline</b><small>${s.deadline ? esc(s.deadline) : "No deadline"}${s.slots ? " · " + slotsLeft(s) + " of " + s.slots + " slots left" : ""}</small></div></div>
         ${m ? (m.status === "rejected" && m.reason ? `<p class="note">Reason: ${esc(m.reason)}</p>` : m.status === "approved" ? `<p class="note">Congratulations! You were approved for this scholarship.</p>` : `<p class="note">Your application is pending review.</p>`) : open && canApply(s) ? `<p><button class="btn" data-sa="${esc(s.id)}">Apply</button></p>` : ""}</section>`;
       }).join("") : `<section class="card"><p class="empty">No scholarships are open right now.</p></section>`);
@@ -282,7 +303,8 @@ const pages = {
       <label>Grade 12 1st-semester GWA (%)<input name="gwa" type="number" step="0.01" min="0" max="100" required value="${esc(S.prof.gwa ?? "")}" readonly></label>
       <label>Annual household income (₱)<input name="income" type="number" min="0" required value="${esc(S.prof.income ?? "")}" readonly></label>
       <label>First-choice course<input name="course" required readonly value="${esc(S.prof.course)}"></label>
-      ${(() => { const open = S.schos.filter(isOpen); return open.length ? `<label>Scholarship you are applying for<select name="schoId" required><option value="">Choose a scholarship</option>${open.map(s => `<option value="${esc(s.id)}">${esc(s.name)}${S.prof.gwaVerified ? " · you would get " + esc(coverText(coverage(s, S.prof.gwa))) : ""}</option>`).join("")}</select></label>` : `<p class="note">No scholarships are open right now. You can still apply for the exam.</p>`; })()}
+      ${(() => { const open = S.schos.filter(isOpen); return open.length ? `<label>Scholarship you are applying for<select name="schoId" required><option value="">Choose a scholarship</option>${open.map(s => `<option value="${esc(s.id)}">${esc(s.name)}${S.prof.gwaVerified ? " · you would get " + esc(coverFull(s, coverage(s, S.prof.gwa))) : ""}</option>`).join("")}</select></label>` : `<p class="note">No scholarships are open right now. You can still apply for the exam.</p>`; })()}
+      ${S.prof.level ? "" : levelFields()}
       ${schedFields()}
       <label class="chk"><input type="checkbox" name="cit" required> I am a Filipino citizen and the information above is true.</label>
       <button class="btn" type="submit">Submit application</button></form></section>`;
@@ -321,8 +343,9 @@ const pages = {
     return `<section class="card"><div class="head"><h2>Profile photo</h2></div><div class="pp"><div class="pp-img">${S.photoUrl ? `<img src="${esc(S.photoUrl)}" alt="Your profile photo">` : esc((p.name || "S")[0].toUpperCase())}</div>
       <div><label class="btn alt pick">${S.photoUrl ? "Change photo" : "Upload photo"}<input type="file" id="photo" accept=".jpg,.jpeg,.png" hidden></label><br><small>JPG or PNG, up to 5 MB.</small></div></div></section>
     <section class="card"><div class="head"><h2>Your details</h2></div><form class="fm" id="pf"><label>Email<input value="${esc(p.email)}" disabled></label>${f("name", "Full name")}${f("phone", "Mobile number", "tel")}${f("address", "Home address")}${f("school", "School")}${f("strand", "Strand / track")}${f("course", "Intended course")}<button class="btn" type="submit">Save profile</button></form></section>
+    <section class="card"><div class="head"><h2>Education level</h2></div><dl class="sum"><dt>Current level</dt><dd>${esc(levelText(p) || "Not set yet")}</dd><dt>Scholarship coverage</dt><dd>${esc(durText(p) || "Not set yet")}</dd></dl><p class="note">This is set when you apply for the exam. To correct it, contact the scholarship office.</p></section>
     <section class="card"><div class="head"><h2>Bank account for payouts</h2></div><p class="note">Scholarship payouts are sent by bank transfer to this account. The account name should be yours or your parent or guardian's.</p>
-      <form class="fm" id="bf"><label>Bank<input name="bankName" value="${esc(p.bankName)}" placeholder="Example: BDO, BPI, Landbank" maxlength="60" required></label><label>Account name<input name="accountName" value="${esc(p.accountName)}" maxlength="80" required></label><label>Account number<input name="accountNumber" value="${esc(p.accountNumber)}" inputmode="numeric" pattern="[0-9]{8,20}" title="8 to 20 digits" required></label><button class="btn" type="submit">Save bank details</button></form></section>
+      ${(p.bankName && p.accountNumber && !S.bankEdit) ? `<dl class="sum"><dt>Bank</dt><dd>${esc(p.bankName)}</dd><dt>Account name</dt><dd>${esc(p.accountName)}</dd><dt>Account number</dt><dd>•••• ${esc(String(p.accountNumber).slice(-4))}</dd></dl><p class="note">Your bank details are locked so they cannot be changed by mistake.</p><button class="btn alt" type="button" data-bank-edit="1">Edit bank details</button>` : `<form class="fm" id="bf"><label>Bank<input name="bankName" value="${esc(p.bankName)}" placeholder="Example: BDO, BPI, Landbank" maxlength="60" required></label><label>Account name<input name="accountName" value="${esc(p.accountName)}" maxlength="80" required></label><label>Account number<input name="accountNumber" value="${esc(p.accountNumber)}" inputmode="numeric" pattern="[0-9]{8,20}" title="8 to 20 digits" autocomplete="off" required></label><label>Confirm account number<input name="accountNumber2" value="${esc(p.accountNumber)}" inputmode="numeric" pattern="[0-9]{8,20}" title="Type the same account number again" autocomplete="off" required></label><button class="btn" type="submit">Save bank details</button>${p.bankName ? ` <button class="btn alt" type="button" data-bank-cancel="1">Cancel</button>` : ""}</form>`}</section>
     <section class="card"><div class="head"><h2>Verified GWA</h2></div><p class="note">Your GWA was checked against your grade report, so it can only be changed with new proof. An admin reviews the request.</p>
       <div class="row"><div><b>GWA</b><small>${p.gwa != null ? esc(p.gwa) + "%" : "-"}</small></div>${pendG ? tag("Pending") : `<button class="sm alt" data-chg="gwa">Request change</button>`}</div></section>
     ${S.chg.length ? `<section class="card"><div class="head"><h2>Your GWA change requests</h2></div>${S.chg.map(c => `<div class="row"><div><b>${esc(c.label)}</b><small>${esc(c.oldValue)} → ${esc(c.newValue)}${c.decision ? " · " + esc(c.decision) : ""}</small></div>${tag(cap(c.status))}</div>`).join("")}</section>` : ""}`;
@@ -364,7 +387,7 @@ document.addEventListener("click", async e => {
     if (!S.prof.gwaVerified || S.prof.gwa == null) { toast("Your GWA has not been verified yet."); return; }
     const f = { gwa: +S.prof.gwa, income: +S.prof.income || 0, course: S.prof.course || "", school: S.prof.school || "", coverage: coverage(s, S.prof.gwa) };
     const miss = meets(s, f);
-    const summary = `<dl class="sum"><dt>Scholarship</dt><dd>${esc(s.name)}</dd><dt>Verified GWA</dt><dd>${esc(f.gwa)}%</dd><dt>You would receive</dt><dd>${esc(coverText(f.coverage))}</dd><dt>Household income</dt><dd>₱${f.income.toLocaleString()}</dd><dt>Course</dt><dd>${esc(f.course)}</dd></dl>`
+    const summary = `<dl class="sum"><dt>Scholarship</dt><dd>${esc(s.name)}</dd><dt>Verified GWA</dt><dd>${esc(f.gwa)}%</dd><dt>You would receive</dt><dd>${esc(coverFull(s, f.coverage))}</dd><dt>Household income</dt><dd>₱${f.income.toLocaleString()}</dd><dt>Course</dt><dd>${esc(f.course)}</dd></dl>`
       + (miss.length ? `<p class="note warn">You do not meet: ${esc(miss.join("; "))}. You can still submit, and an admin makes the final decision.</p>` : `<p class="note good">You meet the listed requirements.</p>`)
       + `<label class="chk"><input type="checkbox" required> I confirm these details are true and I understand that false information can disqualify me.</label>`;
     if (!await ask("Are you sure you want to submit this application?", [], "Yes, submit", summary)) return;
@@ -416,11 +439,21 @@ document.addEventListener("submit", async e => {
       if (!await ask("Are you sure you want to submit your exam application?", [], "Yes, submit", `<dl class="sum"><dt>Name</dt><dd>${esc(P.name)}</dd><dt>Scholarship</dt><dd>${esc(sch?.name || "None chosen")}</dd><dt>Exam schedule</dt><dd>${esc(f.examDate)} · ${esc(timeLabel(f.examTime))}</dd><dt>Location</dt><dd>${esc(f.examLocation)}</dd></dl><p class="note">Your details cannot be edited after you submit. Then wait for the admin.</p>`)) { btn.disabled = false; return; }
       const gwa = S.prof.gwaVerified ? +S.prof.gwa : +f.gwa, income = S.prof.gwaVerified ? +S.prof.income : +f.income;
       if (!(gwa >= 0 && gwa <= 100) || !(income >= 0)) throw { message: "Check your GWA and income values." };
+      let lv = { level: P.level || "", courseYears: P.courseYears || "", levelSY: P.levelSY || null };
+      if (!P.level) {
+        if (!f.level) throw { message: "Choose your current level." };
+        if (yearNo(f.level)) {
+          if (!f.courseYears) throw { message: "Choose how many years your course is." };
+          if (+f.courseYears < yearNo(f.level)) throw { message: "Your course cannot be shorter than your current year." };
+        }
+        lv = { level: f.level, courseYears: yearNo(f.level) ? +f.courseYears : "", levelSY: syStart() };
+      }
       await claimSeat(f); seatHeld = f;
+      if (!P.level) { await updateDoc(doc(db, "users", S.u.uid), lv); S.prof = { ...S.prof, ...lv }; }
       const appId = "AVZ-" + new Date().getFullYear() + "-" + S.u.uid.slice(0, 6).toUpperCase();
       await setDoc(doc(db, "applications", S.u.uid), {
         uid: S.u.uid, appId, name: P.name, email: S.prof.email, createdAt: serverTimestamp(),
-        exam: { status: "pending", reason: "", form: { school: P.school, strand: P.strand, gwa, income, course: P.course, examDate: f.examDate, examTime: f.examTime, examLocation: f.examLocation.trim(), schoId: sch?.id || "", schoName: sch?.name || "" } },
+        exam: { status: "pending", reason: "", form: { school: P.school, strand: P.strand, gwa, income, course: P.course, level: lv.level, courseYears: lv.courseYears, levelSY: lv.levelSY, examDate: f.examDate, examTime: f.examTime, examLocation: f.examLocation.trim(), schoId: sch?.id || "", schoName: sch?.name || "" } },
         seat: true, schedule: null, result: { status: "awaiting", published: false }, final: { decision: "pending", published: false },
         history: [entry("student", "Submitted examination application")]
       });
@@ -530,7 +563,7 @@ document.addEventListener("click", async e => {
   const open = S.schos.filter(isOpen);
   const r = await ask("Are you sure you want to resubmit your exam application?", [], "Yes, resubmit",
     `<p class="note">This is attempt ${n + 1} of ${MAX_APP}. The admin will review it again using your current profile details.</p>`
-    + (open.length ? `<label>Scholarship you are applying for<select name="schoId" required><option value="">Choose a scholarship</option>${open.map(s => `<option value="${esc(s.id)}" ${s.id === A.exam.form?.schoId ? "selected" : ""}>${esc(s.name)} · you would get ${esc(coverText(coverage(s, P.gwa)))}</option>`).join("")}</select></label>` : "")
+    + (open.length ? `<label>Scholarship you are applying for<select name="schoId" required><option value="">Choose a scholarship</option>${open.map(s => `<option value="${esc(s.id)}" ${s.id === A.exam.form?.schoId ? "selected" : ""}>${esc(s.name)} · you would get ${esc(coverFull(s, coverage(s, P.gwa)))}</option>`).join("")}</select></label>` : "")
     + schedFields(A.exam.form || {}) + `<label class="chk"><input type="checkbox" required> I am a Filipino citizen and the information in my profile is true.</label>`);
   if (!r) return;
   const sch = S.schos.find(x => x.id === r.schoId);
@@ -541,7 +574,7 @@ document.addEventListener("click", async e => {
     await claimSeat(r); held = true;
     await updateDoc(doc(db, "applications", S.u.uid), {
       seat: true, appTry: n + 1, name: P.name,
-      exam: { status: "pending", reason: "", form: { school: P.school, strand: P.strand, gwa: +P.gwa, income: +P.income, course: P.course, examDate: r.examDate, examTime: r.examTime, examLocation: r.examLocation.trim(), schoId: sch?.id || "", schoName: sch?.name || "" } },
+      exam: { status: "pending", reason: "", form: { school: P.school, strand: P.strand, gwa: +P.gwa, income: +P.income, course: P.course, level: P.level || "", courseYears: P.courseYears || "", levelSY: P.levelSY || null, examDate: r.examDate, examTime: r.examTime, examLocation: r.examLocation.trim(), schoId: sch?.id || "", schoName: sch?.name || "" } },
       history: arrayUnion(entry("student", `Resubmitted exam application (attempt ${n + 1} of ${MAX_APP})`))
     });
     held = false;
@@ -572,12 +605,15 @@ document.addEventListener("submit", async e => {
   const f = Object.fromEntries(new FormData(e.target)), btn = e.target.querySelector("button");
   const data = { bankName: f.bankName.trim(), accountName: f.accountName.trim(), accountNumber: f.accountNumber.replace(/\s|-/g, "") };
   if (!/^\d{8,20}$/.test(data.accountNumber)) { toast("Enter a valid account number (8 to 20 digits)."); return; }
+  if (data.accountNumber !== String(f.accountNumber2 || "").replace(/\s|-/g, "")) { toast("The two account numbers do not match."); return; }
+  if (["bankName", "accountName", "accountNumber"].every(k => data[k] === (S.prof[k] || ""))) { toast("No changes to save."); return; }
+  if (!await ask("Confirm your bank details", [], "Yes, they are correct", `<dl class="sum"><dt>Bank</dt><dd>${esc(data.bankName)}</dd><dt>Account name</dt><dd>${esc(data.accountName)}</dd><dt>Account number</dt><dd>${esc(data.accountNumber)}</dd></dl><p class="note warn">Your payouts are sent to this account. Check every detail. Wrong details can delay or lose your payout.</p>`)) return;
   btn.disabled = true;
   try {
     await updateDoc(doc(db, "users", S.u.uid), data);
-    S.prof = { ...S.prof, ...data };
+    S.prof = { ...S.prof, ...data }; S.bankEdit = false;
     aud({ action: "profile.bank_saved", targetType: "user", targetId: S.u.uid, summary: "Saved bank details for payouts" });
-    toast("Bank details saved.");
+    toast("Bank details saved."); render();
   } catch (er) { console.error(er); toast("Could not save: " + (er.code || er.message)); }
   btn.disabled = false;
 });
@@ -603,4 +639,30 @@ document.addEventListener("click", async e => {
     await notify("Your reschedule request was sent. The admin will review it.");
     await reload(); toast("Reschedule request sent.");
   } catch (err) { console.error(err); toast("Failed: " + (err.code || err.message)); }
+});
+
+
+/* ---------- Semester renewal form ---------- */
+document.addEventListener("submit", async e => {
+  if (e.target.id !== "rf") return;
+  e.preventDefault();
+  const sa = Object.values(S.sapps).find(m => m.status === "approved"); if (!sa) return;
+  const gwa = +new FormData(e.target).get("gwa"), file = e.target.elements.file.files[0], btn = e.target.querySelector("button"), t = curTerm(), id = S.u.uid + "_" + t.id;
+  if (!(gwa >= 60 && gwa <= 100)) { toast("Enter a GWA between 60 and 100."); return; }
+  const bad = file ? await checkFile(file) : "Choose your grade report."; if (bad) { toast(bad); return; }
+  btn.disabled = true;
+  try {
+    const path = `${S.u.uid}/renewal/${t.id}-${Date.now()}.${extOf(file)}`;
+    await uploadPrivate(path, file);
+    await setDoc(doc(db, "renewals", id), { uid: S.u.uid, schoId: sa.schoId, schoName: sa.schoName, name: sa.name, email: sa.email, term: t.id, termLabel: t.label, gwa, file: { path, name: file.name }, status: "submitted", submittedAt: serverTimestamp() });
+    aud({ action: "renewal.submitted", targetType: "renewal", targetId: id, summary: `Submitted renewal for ${t.label}` });
+    await reload(); toast("Renewal sent. The admin will review it.");
+  } catch (er) { console.error(er); toast("Failed: " + (er.code || er.message)); }
+  btn.disabled = false;
+});
+
+/* ---------- Bank details: locked until the student presses Edit ---------- */
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-bank-edit],[data-bank-cancel]"); if (!b) return;
+  S.bankEdit = b.hasAttribute("data-bank-edit"); render();
 });

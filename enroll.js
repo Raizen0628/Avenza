@@ -3,7 +3,7 @@ import { auth, db } from "./firebase-config.js";
 import { onAuthStateChanged, multiFactor, signOut } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import { doc, getDoc, setDoc, writeBatch, serverTimestamp }
   from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
-import { esc, ask } from "./core.js";
+import { esc, ask, LEVELS, yearNo, syStart } from "./core.js";
 import { checkFile, uploadPrivate, extOf } from "./files.js";
 import { stageAudit } from "./audit.js";
 
@@ -29,8 +29,11 @@ const STEPS = [
     { k: "school", label: "Senior high school", check: v => v.trim().length >= 3 || "Enter your school name." },
     { k: "strand", label: "Strand / track", strand: 1, check: v => v.trim().length >= 2 || "Enter your strand or track." },
     { k: "lrn", label: "LRN (optional)", ph: "12 digits", check: v => !v || /^\d{12}$/.test(v) || "An LRN has exactly 12 digits." },
-    { k: "course", label: "First-choice course", check: v => v.trim().length >= 3 || "Enter the course you plan to take." },
-    { k: "gwa", label: "Grade 12 first-semester GWA (%)", type: "number", step: "0.01", check: v => num(v, 60, 100) || "Enter a GWA between 60 and 100." }
+    { k: "course", label: "Course (first choice, or your current course)", check: v => v.trim().length >= 3 || "Enter the course you plan to take." },
+    { k: "level", label: "Current level", select: Object.entries(LEVELS), check: v => v ? true : "Choose your current level." },
+    { k: "courseYears", label: "How many years is your course?", select: [[2, "2 years"], [3, "3 years"], [4, "4 years (most courses)"], [5, "5 years"], [6, "6 years"]], when: d => yearNo(d.level) > 0,
+      check: v => !v ? "Choose how many years your course is." : +v < yearNo(S.data.level) ? "Your course cannot be shorter than your current year." : true },
+    { k: "gwa", label: "Latest GWA (%) (Grade 12 first semester, or your last college semester)", type: "number", step: "0.01", check: v => num(v, 60, 100) || "Enter a GWA between 60 and 100." }
   ] },
   { title: "Household", hint: "Used only to check scholarship eligibility.", fields: [
     { k: "income", label: "Annual household income (₱)", type: "number", check: v => num(v, 0, 100000000) || "Enter a number, or 0 if none." },
@@ -108,6 +111,7 @@ function form() {
   if (st.fields) $("enf").addEventListener("input", e => {
     const n = e.target.name; if (!n) return;
     if (n === "strandPick") { S.data.strandPick = e.target.value; S.data.strand = e.target.value === "Other" ? "" : e.target.value; clearErr("strand"); form(); $("f-strand")?.focus(); return; }
+    if (n === "level") { S.data.level = e.target.value; if (!yearNo(S.data.level)) S.data.courseYears = ""; clearErr(n); form(); return; }
     S.data[n] = e.target.value; clearErr(n);
   });
   if (st.title === "Documents") $("enf").addEventListener("change", onFile);
@@ -122,7 +126,8 @@ const strandField = () => { const pick = strandPick(), other = pick === "Other";
   <select id="f-strandPick" name="strandPick" aria-describedby="e-strand"><option value="">Choose your strand</option>${STRANDS.map(s => `<option ${pick === s ? "selected" : ""}>${esc(s)}</option>`).join("")}<option ${other ? "selected" : ""}>Other</option></select>
   ${other ? `<input id="f-strand" name="strand" type="text" placeholder="Type your strand or track" value="${esc(STRANDS.includes(S.data.strand) ? "" : S.data.strand)}" style="margin-top:8px">` : ""}
   <small class="fe" id="e-strand"></small></div>`; };
-const field = f => f.strand ? strandField() : `<div class="fld ${f.wide ? "wide" : ""}"><label for="f-${f.k}">${f.label}</label>
+const selectField = f => `<div class="fld"><label for="f-${f.k}">${f.label}</label><select id="f-${f.k}" name="${f.k}" aria-describedby="e-${f.k}"><option value="">Choose…</option>${f.select.map(([v, l]) => `<option value="${v}" ${String(S.data[f.k] ?? "") === String(v) ? "selected" : ""}>${esc(l)}</option>`).join("")}</select><small class="fe" id="e-${f.k}"></small></div>`;
+const field = f => f.when && !f.when(S.data) ? "" : f.strand ? strandField() : f.select ? selectField(f) : `<div class="fld ${f.wide ? "wide" : ""}"><label for="f-${f.k}">${f.label}</label>
   <input id="f-${f.k}" name="${f.k}" type="${f.type || "text"}" ${f.step ? `step="${f.step}"` : ""} ${f.ph ? `placeholder="${f.ph}"` : ""} ${f.ac ? `autocomplete="${f.ac}"` : ""} value="${esc(S.data[f.k])}" aria-describedby="e-${f.k}">
   <small class="fe" id="e-${f.k}"></small></div>`;
 
@@ -137,10 +142,10 @@ const docRow = d => {
 function review() {
   const d = S.data, row = (l, v) => `<dt>${l}</dt><dd>${esc(v || "-")}</dd>`;
   return `<dl class="sum">${row("Name", d.name)}${row("Birthdate", d.birthdate)}${row("Mobile", d.phone)}${row("Address", d.address)}
-    ${row("School", d.school)}${row("Strand", d.strand)}${row("LRN", d.lrn)}${row("Course", d.course)}${row("GWA", d.gwa ? d.gwa + "%" : "")}
+    ${row("School", d.school)}${row("Strand", d.strand)}${row("LRN", d.lrn)}${row("Course", d.course)}${row("Level", LEVELS[d.level])}${yearNo(d.level) ? row("Course length", d.courseYears ? d.courseYears + " years" : "") : ""}${row("GWA", d.gwa ? d.gwa + "%" : "")}
     ${row("Annual income", d.income !== "" ? "₱" + (+d.income).toLocaleString() : "")}${row("Guardian", d.guardian)}${row("Guardian mobile", d.guardianPhone)}
     ${DOCS.map(x => row(x.label, S.files[x.key]?.name || S.prev[x.key]?.name)).join("")}</dl>
-    <label class="chk"><input type="checkbox" id="ack"> I confirm that everything above is true and the documents are mine. I understand that false information can disqualify me.</label>`;
+    <label class="chk"><input type="checkbox" id="ack"> I confirm that everything above is true and the documents are mine. I understand that false information can disqualify me. I also agree that Avenza and the scholarship office may collect and process my personal data, IDs, income proof and bank details for this scholarship, as stated in the Data Privacy Act of 2012.</label>`;
 }
 
 /* ---------- Behaviour ---------- */
@@ -157,6 +162,7 @@ async function onFile(e) {
 function validateStep() {
   const st = STEPS[S.step]; let first = null;
   if (st.fields) for (const f of st.fields) {
+    if (f.when && !f.when(S.data)) continue;
     const r = f.check(String(S.data[f.k] ?? ""));
     if (r !== true && r) { setErr(f.k, r); first = first || f.k; }
   }
@@ -180,6 +186,8 @@ async function onSubmit(e) {
     }
     const payload = Object.fromEntries(Object.entries(S.data).map(([k, v]) => [k, typeof v === "string" ? v.trim() : v]));
     delete payload.strandPick;
+    if (yearNo(payload.level)) payload.courseYears = +payload.courseYears; else delete payload.courseYears;
+    payload.levelSY = syStart(); payload.consent = true;
     payload.phone = payload.phone.replace(/\s|-/g, ""); payload.guardianPhone = payload.guardianPhone.replace(/\s|-/g, "");
     payload.gwa = +payload.gwa; payload.income = +payload.income;
     const batch = writeBatch(db);

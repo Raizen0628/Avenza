@@ -1,5 +1,5 @@
 import { auth, db } from "./firebase-config.js";
-import { esc, tag, when, toast, ask, entry, cap, peso, meets, reqText, tiersOf, coverage, coverText } from "./core.js";
+import { esc, tag, when, toast, ask, entry, cap, peso, meets, reqText, tiersOf, coverage, coverText, levelText, durText, lastBase, syStart, curTerm, renewalOpen, amountText, coverFull } from "./core.js";
 import { stageAudit, logAudit } from "./audit.js";
 import { signedUrl } from "./files.js";
 import { icon } from "./icons.js";
@@ -22,10 +22,10 @@ async function mailIt(to, text) {
 
 const $ = id => document.getElementById(id);
 const S = {};
-const TITLES = { enroll: "Enrollment Review", changes: "Profile Changes", apps: "Examination Applications", sched: "Exam Schedules", res: "Exam Results", docs: "Document Verification", schos: "Scholarships", sapps: "Scholarship Applications", payouts: "Payouts", sch: "Program Information", ann: "Announcements", people: "Applicant Management", audit: "Audit Log" };
+const TITLES = { enroll: "Enrollment Review", changes: "Profile Changes", apps: "Examination Applications", sched: "Exam Schedules", res: "Exam Results", docs: "Document Verification", schos: "Scholarships", sapps: "Scholarship Applications", payouts: "Payouts", renew: "Renewals", sch: "Program Information", ann: "Announcements", people: "Applicant Management", audit: "Audit Log" };
 let page = "enroll";
-const ICON = Object.fromEntries(Object.keys(TITLES).map(k => [k, icon(k)]));
-const pend = k => k === "changes" && S.chg ? S.chg.filter(c => c.status === "pending").length : k === "enroll" && S.enr ? S.enr.filter(e => e.status === "pending").length : k === "apps" && S.apps ? S.apps.filter(a => a.exam.status === "pending").length : k === "sapps" && S.sapps ? S.sapps.filter(a => a.status === "pending").length : 0;
+const ICON = Object.fromEntries(Object.keys(TITLES).map(k => [k, icon(k === "renew" ? "docs" : k)]));
+const pend = k => k === "changes" && S.chg ? S.chg.filter(c => c.status === "pending").length : k === "enroll" && S.enr ? S.enr.filter(e => e.status === "pending").length : k === "apps" && S.apps ? S.apps.filter(a => a.exam.status === "pending").length : k === "sapps" && S.sapps ? S.sapps.filter(a => a.status === "pending").length : k === "renew" && S.ren ? S.ren.filter(r => r.status === "submitted").length : 0;
 const navHtml = () => Object.entries(TITLES).map(([k, v]) => `<button data-p="${k}"><span class="ic">${ICON[k]}</span>${v}${pend(k) ? `<em class="pill">${pend(k)}</em>` : ""}</button>`).join("");
 $("nav").innerHTML = navHtml();
 
@@ -42,10 +42,12 @@ async function load() {
     S.enr = await rows("enrollments"); S.enr.sort((x, y) => (y.submittedAt?.seconds || 0) - (x.submittedAt?.seconds || 0));
     S.sapps.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
     S.ann.sort((a, b) => (b.ts?.seconds || 0) - (a.ts?.seconds || 0));
+    try { S.ren = await rows("renewals"); S.ren.sort((x, y) => (y.submittedAt?.seconds || 0) - (x.submittedAt?.seconds || 0)); } catch (e) { console.warn("Renewals not loaded:", e.code || e.message); S.ren = []; }
     try { S.slots = Object.fromEntries((await rows("examSlots")).map(x => [x.id, x])); } catch (e) { S.slots = {}; }
     const st = await getDoc(doc(db, "settings", "scholarship")); S.set = st.exists() ? st.data() : {};
     render();
     sweepOverdue().catch(console.warn);
+    sweepCompleted().catch(console.warn);
   } catch (e) { console.error(e); $("view").innerHTML = `<div class="card"><p class="note">Could not load data (${esc(e.code || e.message)}). Make sure the rules are published and your user has role "admin".</p></div>`; }
 }
 
@@ -130,10 +132,10 @@ const pages = {
         const s = S.schos.find(x => x.id === a.schoId), miss = s ? meets(s, a.form) : [];
         return [`<b>${esc(a.name)}</b><br><small>${esc(a.email)}</small>`, esc(a.schoName), `${esc(a.form.gwa)}% · ₱${(+a.form.income).toLocaleString()}<br><small>${esc(a.form.course)} · ${esc(coverText(a.form.coverage ?? (s ? coverage(s, a.form.gwa) : 0)))}</small>`,
           miss.length ? tag("Not qualified") + `<br><small>${esc(miss.join("; "))}</small>` : tag("Qualified"),
-          tag(cap(a.status)) + (a.reason ? `<br><small>${esc(a.reason)}</small>` : ""),
+          tag(cap(a.status)) + (a.probation ? " " + tag("Probation") : "") + (a.reason ? `<br><small>${esc(a.reason)}</small>` : ""),
           a.status === "pending" ? btn("sok", a.id, "Approve") + btn("sno", a.id, "Reject", "bad")
             : a.status === "approved" ? btn("payout", a.id, "Send payout") + btn("srevoke", a.id, "Revoke", "bad") + (paidOf(a.id) ? `<br><small>${esc(peso(paidOf(a.id)))} sent</small>` : "") : ""];
-      }), ["Pending", "Approved", "Rejected"]));
+      }), ["Pending", "Approved", "Probation", "Ended", "Completed", "Rejected"]));
   },
   payouts() {
     const L = S.pay || [], total = L.reduce((n, p) => n + (+p.amount || 0), 0), c = t => L.filter(p => p.status === t).length;
@@ -193,6 +195,16 @@ const pages = {
   ann() {
     return `<p><button class="btn" data-a="newann">+ New announcement</button></p>` + card("Announcements", table(["Title", "Date", "Status", "Actions"], S.ann.map(n => [`<b>${esc(n.title)}</b><br><small>${esc(n.body)}</small>`, when(n.ts), tag(n.status === "published" ? "Published" : "Archived"), btn("editann", n.id, "Edit", "alt") + btn("togann", n.id, n.status === "published" ? "Archive" : "Publish")])));
   },
+  renew() {
+    const t = curTerm(), ST = { submitted: "Submitted", approved: "Renewed", probation: "Probation", ended: "Ended", returned: "Returned" };
+    const missing = S.sapps.filter(a => a.status === "approved" && renewalOpen(S.apps.find(x => x.id === a.uid)?.exam?.form, a.createdAt?.seconds ? new Date(a.createdAt.seconds * 1000) : null) && !S.ren.some(r => r.id === a.uid + "_" + t.id));
+    return card("Renewal requests", `<p class="note">Scholars send their grade report every semester. If the verified GWA is at least the scholarship's minimum, the scholarship is renewed. If it is lower, the scholar goes on probation for one semester. A second low GWA ends the scholarship and returns the slot.</p>`
+      + table(["Scholar", "Term", "GWA typed", "Grade report", "Status", "Action"], S.ren.map(r => [`<b>${esc(r.name)}</b><br><small>${esc(r.email)}</small>`, esc(r.termLabel), esc(r.gwa) + "%",
+        `<a href="#" data-file="${esc(r.file?.path || "")}" data-doc="${esc(r.id)}">${esc(r.file?.name || "Open")}</a>`,
+        tag(ST[r.status] || r.status) + (r.verifiedGwa ? `<br><small>Verified ${esc(r.verifiedGwa)}%</small>` : "") + (r.note ? `<br><small>${esc(r.note)}</small>` : ""),
+        r.status === "submitted" ? btn("rview", r.id, "Review") + btn("rret", r.id, "Return", "alt") : ""]), ["Submitted", "Renewed", "Probation", "Ended", "Returned"]))
+      + card("Not yet submitted · " + t.label, missing.length ? `<ul class="plain">${missing.map(a => `<li><b>${esc(a.name)}</b> <small>${esc(a.email)} · ${esc(a.schoName)}${a.probation ? " · on probation" : ""}</small></li>`).join("")}</ul>` : `<p class="note">Every active scholar has sent a renewal for this semester.</p>`);
+  },
   people() {
     return card("Applicants", table(["Applicant", "Email", "Stage", "Action"], S.apps.map(a => [nm(a), esc(a.email), a.result.published ? "Documents" : a.schedule ? "Exam" : a.exam.status === "rejected" ? "Rejected" : a.exam.status === "approved" ? "Approved" : "Pending review", btn("hist", a.id, "History", "alt")])));
   },
@@ -226,7 +238,7 @@ const dueAt = d => Timestamp.fromDate(new Date(d + "T23:59:59"));
 const todayIso = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
 const wkend = iso => [0, 6].includes(new Date(iso + "T00:00:00").getDay());
 const flat = o => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.replace(/\./g, "_"), v]));
-const FLD = [["name", "Name"], ["provider", "Provider"], ["description", "Description"], ["maxIncome", "Max income"], ["slots", "Slots"], ["deadline", "Deadline"]];
+const FLD = [["name", "Name"], ["provider", "Provider"], ["description", "Description"], ["maxIncome", "Max income"], ["slots", "Slots"], ["amount", "Amount per semester"], ["deadline", "Deadline"]];
 const diff = (o, n) => [...FLD.map(([k, l]) => [l, o[k], n[k]]), ...[25, 50, 75, 100].map(p => [`GWA for ${p}%`, tiersOf(o)["t" + p], n.tiers["t" + p]])]
   .map(([l, x, y]) => [l, String(x || ""), String(y || "")]).filter(([, x, y]) => x !== y);
 
@@ -254,10 +266,16 @@ async function sendPayout(appId) {
   const bankHtml = u.bankName && u.accountNumber
     ? `<dl class="sum"><dt>Send to bank</dt><dd>${esc(u.bankName)}</dd><dt>Account name</dt><dd>${esc(u.accountName)}</dd><dt>Account number</dt><dd>${esc(u.accountNumber)}</dd></dl>`
     : `<p class="note warn">${esc(x.name)} has not added bank details yet. Ask the student to add them in Profile first.</p>`;
+  const sch0 = S.schos.find(v => v.id === x.schoId), amt = amountText(sch0, x.form?.coverage ?? (sch0 ? coverage(sch0, x.form?.gwa) : 0));
+  const pct = x.form?.coverage ?? (sch0 ? coverage(sch0, x.form?.gwa) : 0), amtNum = sch0?.amount && pct ? Math.round(+sch0.amount * pct) / 100 : "";
+  const amtHtml = amt ? `<p class="note good">Scholarship amount: <b>${esc(amt)}</b> (${esc(coverText(x.form?.coverage ?? 0))}).</p>` : "";
+  const coverHtml = u.level
+    ? `<dl class="sum"><dt>Level</dt><dd>${esc(levelText(u))}</dd><dt>Scholarship coverage</dt><dd>${esc(durText(u) || "-")}</dd></dl>${lastBase(u) && syStart() > lastBase(u) ? `<p class="note warn">This student's course should already be finished (${esc(durText(u).split("until ")[1] || "")}). Check before sending.</p>` : ""}`
+    : "";
   const r = await ask("Send payout to " + x.name, [], "Review", `<p class="note">Use this after you have already sent the money by bank transfer. Avenza does not transfer money itself. It records the payout and tells the student.</p>
-    ${bankHtml}
+    ${amtHtml}${coverHtml}${bankHtml}
     ${prior.length ? `<p class="note warn">${esc(peso(paidOf(appId)))} was already sent for this application (${prior.length} payout${prior.length === 1 ? "" : "s"}).</p>` : ""}
-    <label>Amount (₱)<input name="amount" type="number" min="1" max="1000000" step="0.01" required></label>
+    <label>Amount (₱)${amtNum ? " · filled in from the scholarship, you can change it" : ""}<input name="amount" type="number" min="1" max="1000000" step="0.01" value="${amtNum}" required></label>
     <label>How it was sent<input name="method" value="Bank transfer" readonly></label>
     <label>Reference number<input name="ref" maxlength="60" required></label>
     <label>Note (optional)<textarea name="note" rows="2" maxlength="200"></textarea></label>`);
@@ -294,7 +312,7 @@ function reviewEnroll(id) {
   d.innerHTML = `<div class="dlg"><h3>Enrollment review</h3>
     <div class="cols2"><div><h4>Personal</h4><dl class="sum">${row("Name", f.name)}${row("Birthdate", f.birthdate)}${row("Mobile", f.phone)}${row("Address", f.address)}</dl>
     <h4>Household</h4><dl class="sum">${row("Annual income", f.income ? "₱" + (+f.income).toLocaleString() : "")}${row("Guardian", f.guardian)}${row("Guardian mobile", f.guardianPhone)}</dl></div>
-    <div><h4>Academic</h4><dl class="sum">${row("School", f.school)}${row("Strand", f.strand)}${row("LRN", f.lrn)}${row("Course", f.course)}${row("GWA", f.gwa ? f.gwa + "%" : "")}</dl>
+    <div><h4>Academic</h4><dl class="sum">${row("School", f.school)}${row("Strand", f.strand)}${row("LRN", f.lrn)}${row("Course", f.course)}${row("Level", levelText(f))}${row("Scholarship coverage", durText(f))}${row("GWA", f.gwa ? f.gwa + "%" : "")}</dl>
     <h4>Documents</h4><ul class="plain files">${(e.files || []).map(x => `<li><a href="#" data-file="${esc(x.path)}" data-doc="${esc(e.id)}">${esc(x.label)}</a> <small>${esc(x.name)}</small></li>`).join("") || "<li>No files</li>"}</ul></div></div>
     ${pending ? "" : `<p class="note">${esc(cap(e.status))}${e.reviewedBy ? " by " + esc(e.reviewedBy) : ""}${e.reason ? ". Reason: " + esc(e.reason) : ""}</p>`}
     <div class="acts"><button class="alt" data-x="close">Close</button>${pending ? `<button class="bad" data-x="declined">Decline</button><button data-x="approved">Approve</button>` : ""}${locked ? `<button data-x="bonus">Allow another attempt</button>` : ""}</div></div>`;
@@ -336,7 +354,7 @@ async function decideEnroll(e, status, reason) {
   const f = e.form || {}, now = serverTimestamp(), batch = writeBatch(db);
   const msg = status === "approved" ? "Your enrollment was approved. You can now use Avenza." : "Your enrollment was declined. Reason: " + reason + " Please fix it and resubmit.";
   batch.update(doc(db, "enrollments", e.id), { status, reason, reviewedBy: S.u.email, reviewedByUid: S.u.uid, reviewedAt: now });
-  if (status === "approved") batch.set(doc(db, "users", e.id), { name: f.name, phone: f.phone, address: f.address, school: f.school, strand: f.strand, course: f.course, birthdate: f.birthdate, gwa: f.gwa, income: f.income, gwaVerified: true, verified: true, verifiedAt: now }, { merge: true });
+  if (status === "approved") batch.set(doc(db, "users", e.id), { name: f.name, phone: f.phone, address: f.address, school: f.school, strand: f.strand, course: f.course, birthdate: f.birthdate, gwa: f.gwa, income: f.income, ...(f.level ? { level: f.level, courseYears: f.courseYears ?? "", levelSY: f.levelSY ?? null } : {}), gwaVerified: true, verified: true, verifiedAt: now }, { merge: true });
   stageAudit(batch, { action: "enrollment." + status, targetType: "enrollment", targetId: e.id, summary: `${f.name}: enrollment ${status}`, reason, before: { status: e.status }, after: status === "approved" ? { status, gwa: f.gwa, gwaChecked: true } : { status }, role: "admin" });
   batch.set(doc(collection(db, "notifications")), { uid: e.id, text: msg, ts: now });
   try { await batch.commit(); mailIt(e.email, msg); await load(); toast("Enrollment " + status + "."); }
@@ -423,6 +441,55 @@ async function autoScholar(uid) {
   }
   batch.set(doc(collection(db, "notifications")), { uid, text: msg, ts: now });
   try { await batch.commit(); mailIt(A.email, msg); } catch (er) { console.error(er); toast("Document saved, but the automatic scholarship step failed: " + (er.code || er.message)); }
+}
+
+/* Renewal decisions */
+async function reviewRenewal(R, patch, msg, action) {
+  const batch = writeBatch(db);
+  batch.update(doc(db, "renewals", R.id), { ...patch, reviewedBy: S.u.email, reviewedAt: serverTimestamp() });
+  batch.set(doc(collection(db, "notifications")), { uid: R.uid, text: msg, ts: serverTimestamp() });
+  stageAudit(batch, { action, targetType: "renewal", targetId: R.id, summary: `${R.name}: ${R.termLabel} ${patch.status}`.slice(0, 300), role: "admin" });
+  try { await batch.commit(); mailIt(R.email, msg); await load(); toast("Saved."); } catch (er) { console.error(er); toast("Failed: " + (er.code || er.message)); }
+}
+async function decideRenewal(R, g, note) {
+  const s = S.schos.find(x => x.id === R.schoId), sa = S.sapps.find(x => x.uid === R.uid && x.schoId === R.schoId);
+  if (!sa || sa.status !== "approved") { toast("This student is no longer an active scholar."); return; }
+  const min = s ? tiersOf(s).t25 : 75, now = serverTimestamp(), batch = writeBatch(db);
+  const out = g >= min ? "approved" : sa.probation ? "ended" : "probation";
+  const msg = out === "approved" ? `Your scholarship was renewed for ${R.termLabel}. Verified GWA: ${g}%.`
+    : out === "probation" ? `Your GWA (${g}%) is below the minimum of ${min}%. You are on probation for the next semester. Raise your GWA to keep your scholarship.`
+    : `Your GWA (${g}%) is still below the minimum of ${min}% after probation, so your scholarship has ended.`;
+  batch.update(doc(db, "renewals", R.id), { status: out, verifiedGwa: g, note, reviewedBy: S.u.email, reviewedAt: now });
+  if (out === "approved") batch.update(doc(db, "scholarshipApps", sa.id), { probation: false, lastRenewal: R.term, "form.gwa": g, "form.coverage": s ? coverage(s, g) : 0 });
+  else if (out === "probation") batch.update(doc(db, "scholarshipApps", sa.id), { probation: true, lastRenewal: R.term });
+  else {
+    batch.update(doc(db, "scholarshipApps", sa.id), { status: "ended", probation: false, reason: `GWA ${g}% below ${min}% after probation (${R.termLabel})`, endedAt: now });
+    if (s) batch.update(doc(db, "scholarships", s.id), { filled: S.sapps.filter(y => y.schoId === s.id && y.status === "approved" && y.id !== sa.id).length });
+  }
+  batch.set(doc(collection(db, "notifications")), { uid: R.uid, text: msg + (note ? " Note: " + note : ""), ts: now });
+  stageAudit(batch, { action: "renewal." + out, targetType: "renewal", targetId: R.id, summary: `${R.name}: ${R.termLabel}, GWA ${g}, ${out}`.slice(0, 300), after: { gwa: g, min, out }, role: "admin" });
+  try { await batch.commit(); mailIt(R.email, msg); await load(); toast(out === "approved" ? "Scholarship renewed." : out === "probation" ? "Scholar is now on probation." : "Scholarship ended and the slot was returned."); }
+  catch (er) { console.error(er); toast("Failed: " + (er.code || er.message) + ". Nothing was changed."); }
+}
+
+/* A scholar whose course years are over is marked completed automatically (checked when an admin opens the portal). */
+let sweptC = false;
+async function sweepCompleted() {
+  if (sweptC) return; sweptC = true;
+  const done = S.sapps.filter(a => a.status === "approved").filter(a => { const lb = lastBase(S.apps.find(x => x.id === a.uid)?.exam?.form); return lb && syStart() > lb; }).slice(0, 100);
+  if (!done.length) return;
+  const batch = writeBatch(db), ts = serverTimestamp(), ids = new Set(done.map(a => a.id)), msgs = [];
+  done.forEach(a => {
+    const msg = "Congratulations! You finished the course years covered by your scholarship, so your scholarship is now marked as completed.";
+    msgs.push([a.email, msg]);
+    batch.update(doc(db, "scholarshipApps", a.id), { status: "completed", completedAt: ts });
+    batch.set(doc(collection(db, "notifications")), { uid: a.uid, text: msg, ts });
+    stageAudit(batch, { action: "scholarship.completed", targetType: "scholarshipApp", targetId: a.id, summary: `${a.name}: scholarship completed`.slice(0, 300), role: "admin" });
+  });
+  [...new Set(done.map(a => a.schoId))].forEach(sid => { if (S.schos.some(x => x.id === sid)) batch.update(doc(db, "scholarships", sid), { filled: S.sapps.filter(y => y.schoId === sid && y.status === "approved" && !ids.has(y.id)).length }); });
+  await batch.commit();
+  msgs.forEach(([to, m]) => mailIt(to, m));
+  await load(); toast(`${done.length} scholar${done.length === 1 ? "" : "s"} completed the scholarship.`);
 }
 
 /* Missed document deadline: the slot is forfeited automatically (checked whenever an admin opens the portal). */
@@ -535,6 +602,22 @@ document.addEventListener("click", async e => {
   if (k === "payout") { sendPayout(id); return; }
   if (k === "paycsv") { exportPayouts(); return; }
   if (k === "schedcsv") { exportSched(); return; }
+  if (k === "rview" || k === "rret") {
+    const R = S.ren.find(v => v.id === id); if (!R || R.status !== "submitted") return;
+    if (k === "rret") {
+      const r = await ask("Return renewal · " + R.name, [{ k: "r", label: "What should the student fix? (required)", area: 1, req: 1 }], "Return");
+      if (r) await reviewRenewal(R, { status: "returned", note: r.r.trim() }, `Your renewal for ${R.termLabel} was returned: ${r.r.trim()}`, "renewal.returned");
+      return;
+    }
+    const s = S.schos.find(x => x.id === R.schoId), sa = S.sapps.find(x => x.uid === R.uid && x.schoId === R.schoId), min = s ? tiersOf(s).t25 : 75;
+    const r = await ask("Review renewal · " + R.name, [{ k: "gwa", label: "GWA shown in the grade report (%)", v: String(R.gwa), req: 1 }, { k: "note", label: "Note to the student (optional)", area: 1 }], "Apply result",
+      `<p class="note">${esc(R.termLabel)}. The student typed <b>${esc(R.gwa)}%</b>. Minimum to keep the scholarship: <b>${min}%</b>.${sa?.probation ? " The student is already on probation, so a GWA below the minimum ends the scholarship." : ""}</p><p><a href="#" data-file="${esc(R.file?.path || "")}" data-doc="${esc(R.id)}">Open the grade report</a></p>`);
+    if (!r) return;
+    const g = +String(r.gwa).replace(",", ".");
+    if (!(g >= 60 && g <= 100)) { toast("Enter a GWA between 60 and 100."); return; }
+    await decideRenewal(R, g, r.note.trim());
+    return;
+  }
   if (k === "rescsv") { exportResults(); return; }
   if (k === "recount") {
     const diffs = S.schos.map(s => [s, S.sapps.filter(y => y.schoId === s.id && y.status === "approved").length]).filter(([s, n]) => (+s.filled || 0) !== n);
@@ -606,12 +689,13 @@ document.addEventListener("click", async e => {
       { k: "t100", label: "Minimum GWA for 100% (full scholarship)", type: "number", v: tiersOf(s).t100, req: 1 },
       { k: "maxIncome", label: "Max annual household income ₱ (blank = none)", v: s.maxIncome || "" },
       { k: "slots", label: "Number of slots (blank = unlimited)", v: s.slots || "" },
+      { k: "amount", label: "Amount ₱ per semester at 100% coverage (blank = not shown)", v: s.amount || "" },
       { k: "deadline", label: "Deadline", type: "date", v: s.deadline }
     ], "Save");
     if (r) {
       const tr = { t25: +r.t25, t50: +r.t50, t75: +r.t75, t100: +r.t100 }, tv = Object.values(tr);
       if (tv.some(v => !(v >= 0 && v <= 100)) || tv.some((v, i) => i && v < tv[i - 1])) { toast("GWA levels must be between 0 and 100 and go up: 25% ≤ 50% ≤ 75% ≤ 100%."); return; }
-      const data = { name: r.name.trim(), provider: r.provider.trim(), description: r.description.trim(), minGwa: tr.t25, tiers: tr, maxIncome: +r.maxIncome || 0, courses: [], slots: +r.slots || 0, deadline: r.deadline || "" };
+      const data = { name: r.name.trim(), provider: r.provider.trim(), description: r.description.trim(), minGwa: tr.t25, tiers: tr, maxIncome: +r.maxIncome || 0, courses: [], slots: +r.slots || 0, amount: +r.amount || 0, deadline: r.deadline || "" };
       const ch = s.id ? diff(s, data) : [];
       if (s.id && !ch.length) { toast("No changes to save."); return; }
       const detail = s.id ? `<ul class="plain">${ch.map(c => `<li><b>${esc(c[0])}</b>: ${esc(c[1] || "none")} → ${esc(c[2] || "none")}</li>`).join("")}</ul>` : `<p class="note">${esc(data.name)}: ${esc(reqText(data))}. It opens to students immediately.</p>`;
@@ -634,7 +718,7 @@ document.addEventListener("click", async e => {
     const full = s?.slots && S.sapps.filter(y => y.schoId === x.schoId && y.status === "approved").length >= s.slots;
     if (full) { toast("All " + s.slots + " slots are filled. No more approvals."); return; }
     const miss = s ? meets(s, x.form) : [];
-    const warn = `<p class="note good">Coverage: ${esc(coverText(x.form.coverage ?? (s ? coverage(s, x.form.gwa) : 0)))}</p>` + (full ? `<p class="note">All ${s.slots} slots are already filled.</p>` : "") + (miss.length ? `<p class="note">Does not meet: ${esc(miss.join("; "))}.</p>` : "");
+    const warn = `<p class="note good">Coverage: ${esc(coverFull(s, x.form.coverage ?? (s ? coverage(s, x.form.gwa) : 0)))}</p>` + (full ? `<p class="note">All ${s.slots} slots are already filled.</p>` : "") + (miss.length ? `<p class="note">Does not meet: ${esc(miss.join("; "))}.</p>` : "");
     if (await ask("Are you sure you want to approve " + x.name + " for " + x.schoName + "?", [], "Yes, approve", warn)) sAct(x, "approved", "");
   }
   if (k === "sno") { const x = S.sapps.find(y => y.id === id), r = await ask("Reject application", [{ k: "r", label: "Reason (required)", area: 1, req: 1 }], "Continue"); if (r && await ask("Are you sure you want to reject this scholarship application?", [], "Yes, reject", `<p class="note warn">The student will see: ${esc(r.r.trim())}</p>`)) sAct(x, "rejected", r.r.trim()); }
