@@ -3,7 +3,7 @@ import { checkFile, uploadPrivate, extOf, signedUrl } from "./files.js";
 import { mountChat } from "./chatbot.js";
 import { logAudit } from "./audit.js";
 import { icon } from "./icons.js";
-import { esc, tag, when, toast, ask, entry, cap, reqText, isOpen, slotsLeft, levelText, durText, LEVELS, yearNo, syStart, curTerm, firstRenewalTerm, termLabel, coverFull, peso, meets, coverage, coverText, tierText, tiersOf, TIER_NAME } from "./core.js";
+import { esc, tag, when, toast, ask, entry, cap, reqText, isOpen, slotsLeft, levelText, durText, LEVELS, yearNo, syStart, curTerm, firstRenewalTerm, termLabel, coverFull, MAX_FAILED_SUBJECTS, peso, meets, coverage, coverText, tierText, tiersOf, TIER_NAME } from "./core.js";
 import { onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import { doc, getDoc, setDoc, updateDoc, addDoc, getDocs, collection, query, where, serverTimestamp, arrayUnion, runTransaction }
   from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
@@ -71,7 +71,7 @@ const aud = o => logAudit(o).catch(e => console.warn("Audit not written:", e));
 const notify = (text) => addDoc(collection(db, "notifications"), { uid: S.u.uid, text, ts: serverTimestamp() });
 const profDone = () => !!(S.prof.name && S.prof.phone && S.prof.school && S.prof.course);
 /* Maximum exam attempts per student (1 + retakes). Keep in sync with firestore.rules. */
-const MAX_EXAM = 2;
+const maxExam = () => 2 + (a()?.examBonus || 0); /* 2 attempts, plus any extra the admin allows */
 const examTry = () => a()?.examAttempt || 1;
 /* Exam applications the admin rejected can be fixed and sent again, up to MAX_APP times in total. Keep in sync with firestore.rules. */
 const MAX_APP = 3;
@@ -161,17 +161,23 @@ const renewalCard = () => {
   const s = S.schos.find(x => x.id === sa.schoId), min = s ? tiersOf(s).t25 : 75, t = curTerm(), R = S.ren[sa.uid + "_" + t.id];
   const hist = Object.values(S.ren).sort((x, y) => y.term.localeCompare(x.term));
   return `<section class="card"><div class="head"><h2>Semester renewal</h2>${sa.probation ? tag("Probation") : tag("Scholar")}</div>
-    <p class="note">To keep your scholarship, send your grade report every semester. Your GWA must be at least <b>${min}%</b>.${sa.probation ? " You are on probation. If your GWA is below the minimum again, your scholarship ends." : " If it is lower, you go on probation for one semester."}</p>
+    <p class="note">To keep your scholarship, send your grade report every semester. Your GWA must be at least <b>${min}%</b> and you should not fail any subject.${sa.probation ? " You are on probation. If your GWA is below the minimum again, your scholarship ends." : " If your GWA is lower, or you fail a subject, you go on probation for one semester."} Failing <b>${MAX_FAILED_SUBJECTS} subjects in total</b> ends the scholarship. Failed subjects so far: <b>${sa.failedTotal || 0} of ${MAX_FAILED_SUBJECTS}</b>.</p>
     <p><b>${esc(t.label)}</b>: ${R ? esc(RSTAT[R.status] || R.status) : "Not yet submitted"}</p>
     ${R?.status === "returned" ? `<p class="note warn">${esc(R.note)}</p>` : ""}
-    ${!R || R.status === "returned" ? `<form class="fm" id="rf"><label>GWA from your grade report (%)<input name="gwa" type="number" step="0.01" min="60" max="100" required></label><label>Grade report (PDF, JPG or PNG, up to 5 MB)<input name="file" type="file" accept=".pdf,.jpg,.jpeg,.png" required></label><button class="btn" type="submit">Submit renewal</button></form>` : ""}
-    ${hist.length ? `<dl class="sum">${hist.map(r => `<dt>${esc(r.termLabel)}</dt><dd>${esc(RSTAT[r.status] || r.status)}${r.verifiedGwa ? " · GWA " + esc(r.verifiedGwa) + "%" : ""}</dd>`).join("")}</dl>` : ""}</section>`;
+    ${!R || R.status === "returned" ? `<form class="fm" id="rf"><label>GWA from your grade report (%)<input name="gwa" type="number" step="0.01" min="60" max="100" required></label><label>Subjects failed or with INC this semester (0 if none)<input name="failed" type="number" step="1" min="0" max="30" value="0" required></label><label>Grade report (PDF, JPG or PNG, up to 5 MB)<input name="file" type="file" accept=".pdf,.jpg,.jpeg,.png" required></label><button class="btn" type="submit">Submit renewal</button></form>` : ""}
+    ${hist.length ? `<dl class="sum">${hist.map(r => `<dt>${esc(r.termLabel)}</dt><dd>${esc(RSTAT[r.status] || r.status)}${r.verifiedGwa ? " · GWA " + esc(r.verifiedGwa) + "%" : ""}${r.verifiedFailed ? " · " + esc(r.verifiedFailed) + " failed" : ""}</dd>`).join("")}</dl>` : ""}</section>`;
 };
 const activeSapp = () => Object.values(S.sapps).find(m => m.status !== "rejected");
 const chosenId = () => a()?.exam?.form?.schoId || "";
 const chosen = () => S.schos.find(x => x.id === chosenId());
 const chosenOpen = () => { const c = chosen(); return !!c && isOpen(c); };
-const canApply = s => passedExam() && (activeSapp() ? activeSapp().schoId === s.id : (!chosenOpen() || chosenId() === s.id));
+/* The student may only apply for the scholarship chosen with the exam application, unless they do not qualify for it (or it is full). Then they can pick another one. */
+const chosenBlocked = () => { const c = chosen(); if (!c) return false; const f = a()?.exam?.form || {}; return meets(c, { gwa: f.gwa, income: f.income }).length > 0 || slotsLeft(c) === 0; };
+/* A scholar without bank details cannot receive a payout, so tell them where to add it. */
+const needBank = () => !S.prof.bankName || !S.prof.accountNumber;
+const bankBanner = () => Object.values(S.sapps).some(m => m.status === "approved") && needBank()
+  ? `<section class="card cta"><div><h2>Add your bank account</h2><p>Your scholarship payouts are sent by bank transfer. Add your bank details in your Profile so you can receive them.</p></div><button class="btn" data-p="profile">Go to Profile</button></section>` : "";
+const canApply = s => passedExam() && (activeSapp() ? activeSapp().schoId === s.id : (!chosenOpen() || chosenId() === s.id || chosenBlocked()));
 const gateNote = () => {
   if (!passedExam()) {
     const res = resultOut();
@@ -221,7 +227,7 @@ async function popups() {
   const sch = activeSapp();
   if (sch && sch.status === "approved" && !seen["scholar_" + sch.schoId]) {
     mark("scholar_" + sch.schoId);
-    await ask("You are now a scholar!", [], "", `<p class="note good">You passed the exam and qualified for <b>${esc(sch.schoName)}</b> (${esc(coverFull(S.schos.find(x => x.id === sch.schoId), sch.form?.coverage || 0))}). Your documents were verified.</p>`);
+    await ask("You are now a scholar!", [], "", `<p class="note good">You passed the exam and qualified for <b>${esc(sch.schoName)}</b> (${esc(coverFull(S.schos.find(x => x.id === sch.schoId), sch.form?.coverage || 0))}). Your documents were verified. Add your bank account in <b>Profile</b> to receive your payouts.</p>`);
   }
   const pn = (S.pay || [])[0];
   if (pn && pn.status === "sent" && !seen["pay_" + pn.id]) {
@@ -259,6 +265,7 @@ const pages = {
   home() {
     const l = S.ann[0], A = a();
     return `<section class="banner"><div><h1>Welcome, ${esc((S.prof.name || "Student").split(" ")[0])}</h1><p>Track your scholarship application in one place.</p></div></section>
+    ${bankBanner()}
     ${A ? "" : `<section class="card cta"><div><h2>Apply for the scholarship exam</h2><p>Submit your application, then wait for the admin to approve it.</p></div><button class="btn" data-p="apply">Apply now</button></section>`}<div class="grid2"><section class="card"><div class="head"><h2>Application summary</h2></div>
       <div class="row"><div><b>Current stage</b><small>${esc(stage())}</small></div></div>
       <div class="row"><div><b>Application ID</b><small>${esc(A?.appId || "Not submitted yet")}</small></div></div>
@@ -266,7 +273,7 @@ const pages = {
     <section class="card"><div class="head"><h2>Latest announcement</h2></div>${l ? `<b>${esc(l.title)}</b><p style="font-size:.85rem">${esc(l.body)}</p><small>${when(l.ts)}</small>` : `<p class="empty">No announcements yet.</p>`}</section></div>${payCard()}`;
   },
   scholarship() {
-    return renewalCard() + `<section class="card"><div class="head"><h2>SM Foundation College Scholarship Program</h2></div>${NOTE}</section>
+    return bankBanner() + renewalCard() + `<section class="card"><div class="head"><h2>SM Foundation College Scholarship Program</h2></div>${NOTE}</section>
     <div class="grid2"><section class="card"><div class="head"><h2>Benefits</h2></div>${list(S.set.benefits)}</section>
     <section class="card"><div class="head"><h2>Priority courses</h2></div>${list(S.set.courses)}</section>
     <section class="card"><div class="head"><h2>Basic qualifications</h2></div>${list(S.set.quals)}</section>
@@ -309,7 +316,7 @@ const pages = {
       <label class="chk"><input type="checkbox" name="cit" required> I am a Filipino citizen and the information above is true.</label>
       <button class="btn" type="submit">Submit application</button></form></section>`;
     let h = prog + lockedCard(A, f);
-    h += `<p class="note">Exam attempt ${examTry()} of ${MAX_EXAM} · Application ID ${esc(A.appId)}${f.schoName ? " · Scholarship: " + esc(f.schoName) : ""}</p>`;
+    h += `<p class="note">Exam attempt ${examTry()} of ${maxExam()} · Application ID ${esc(A.appId)}${f.schoName ? " · Scholarship: " + esc(f.schoName) : ""}</p>`;
     if (X.status === "rejected") {
       const n = appTry(), left = MAX_APP - n;
       h += `<section class="card"><div class="head"><h2>Application rejected</h2></div><p class="note">Reason: ${esc(X.reason)}</p>`
@@ -321,10 +328,10 @@ const pages = {
       h += `<section class="card"><div class="head"><h2>Exam result</h2></div><p class="note good">You passed the exam. Submit your documents in the Documents section${A.docsDue ? " on or before <b>" + esc(A.docsDue) + "</b>" : ""}.</p><button class="btn" data-p="documents">Go to Documents</button></section>`;
     }
     if (resultOut() === "failed") {
-      const n = examTry(), left = MAX_EXAM - n;
+      const n = examTry(), left = maxExam() - n;
       h += `<section class="card"><div class="head"><h2>Exam result</h2></div><p class="note">You did not pass the examination, so document submission is not available.</p>`
-        + (left > 0 ? `<p class="note warn">This was attempt ${n} of ${MAX_EXAM}. You have ${left} attempt${left === 1 ? "" : "s"} left.</p><button class="btn" data-retake="1">Apply to retake the exam</button>`
-                    : `<p class="note">You used all ${MAX_EXAM} exam attempts. Please contact the scholarship office if you think this is a mistake.</p>`) + `</section>`;
+        + (left > 0 ? `<p class="note warn">This was attempt ${n} of ${maxExam()}. You have ${left} attempt${left === 1 ? "" : "s"} left.</p><button class="btn" data-retake="1">Apply to retake the exam</button>`
+                    : `<p class="note">You used all ${maxExam()} exam attempts. Please contact the scholarship office if you think this is a mistake.</p>`) + `</section>`;
     }
     if ((A.pastAttempts || []).length) h += `<p class="note">Previous attempts: ${A.pastAttempts.map(p => "#" + p.n + " " + esc(p.result) + (p.date ? " (" + esc(p.date) + ")" : "")).join(", ")}</p>`;
     return h;
@@ -342,7 +349,7 @@ const pages = {
     const pendG = S.chg.find(c => c.field === "gwa" && c.status === "pending");
     return `<section class="card"><div class="head"><h2>Profile photo</h2></div><div class="pp"><div class="pp-img">${S.photoUrl ? `<img src="${esc(S.photoUrl)}" alt="Your profile photo">` : esc((p.name || "S")[0].toUpperCase())}</div>
       <div><label class="btn alt pick">${S.photoUrl ? "Change photo" : "Upload photo"}<input type="file" id="photo" accept=".jpg,.jpeg,.png" hidden></label><br><small>JPG or PNG, up to 5 MB.</small></div></div></section>
-    <section class="card"><div class="head"><h2>Your details</h2></div><form class="fm" id="pf"><label>Email<input value="${esc(p.email)}" disabled></label>${f("name", "Full name")}${f("phone", "Mobile number", "tel")}${f("address", "Home address")}${f("school", "School")}${f("strand", "Strand / track")}${f("course", "Intended course")}<button class="btn" type="submit">Save profile</button></form></section>
+    <section class="card"><div class="head"><h2>Your details</h2></div>${S.profEdit ? `<form class="fm" id="pf"><label>Email<input value="${esc(p.email)}" disabled></label>${f("name", "Full name")}${f("phone", "Mobile number", "tel")}${f("address", "Home address")}${f("school", "School")}${f("strand", "Strand / track")}${f("course", "Intended course")}<button class="btn" type="submit">Save profile</button> <button class="btn alt" type="button" data-prof-cancel="1">Cancel</button></form>` : `<dl class="sum"><dt>Email</dt><dd>${esc(p.email)}</dd><dt>Full name</dt><dd>${esc(p.name)}</dd><dt>Mobile number</dt><dd>${esc(p.phone)}</dd><dt>Home address</dt><dd>${esc(p.address)}</dd><dt>School</dt><dd>${esc(p.school)}</dd><dt>Strand / track</dt><dd>${esc(p.strand)}</dd><dt>Intended course</dt><dd>${esc(p.course)}</dd></dl><p class="note">Your details are locked so they cannot be changed by mistake.</p><button class="btn alt" type="button" data-prof-edit="1">Edit details</button>`}</section>
     <section class="card"><div class="head"><h2>Education level</h2></div><dl class="sum"><dt>Current level</dt><dd>${esc(levelText(p) || "Not set yet")}</dd><dt>Scholarship coverage</dt><dd>${esc(durText(p) || "Not set yet")}</dd></dl><p class="note">This is set when you apply for the exam. To correct it, contact the scholarship office.</p></section>
     <section class="card"><div class="head"><h2>Bank account for payouts</h2></div><p class="note">Scholarship payouts are sent by bank transfer to this account. The account name should be yours or your parent or guardian's.</p>
       ${(p.bankName && p.accountNumber && !S.bankEdit) ? `<dl class="sum"><dt>Bank</dt><dd>${esc(p.bankName)}</dd><dt>Account name</dt><dd>${esc(p.accountName)}</dd><dt>Account number</dt><dd>•••• ${esc(String(p.accountNumber).slice(-4))}</dd></dl><p class="note">Your bank details are locked so they cannot be changed by mistake.</p><button class="btn alt" type="button" data-bank-edit="1">Edit bank details</button>` : `<form class="fm" id="bf"><label>Bank<input name="bankName" value="${esc(p.bankName)}" placeholder="Example: BDO, BPI, Landbank" maxlength="60" required></label><label>Account name<input name="accountName" value="${esc(p.accountName)}" maxlength="80" required></label><label>Account number<input name="accountNumber" value="${esc(p.accountNumber)}" inputmode="numeric" pattern="[0-9]{8,20}" title="8 to 20 digits" autocomplete="off" required></label><label>Confirm account number<input name="accountNumber2" value="${esc(p.accountNumber)}" inputmode="numeric" pattern="[0-9]{8,20}" title="Type the same account number again" autocomplete="off" required></label><button class="btn" type="submit">Save bank details</button>${p.bankName ? ` <button class="btn alt" type="button" data-bank-cancel="1">Cancel</button>` : ""}</form>`}</section>
@@ -430,7 +437,7 @@ document.addEventListener("submit", async e => {
       if (!await ask("Are you sure you want to save these changes?", [], "Yes, save", list)) { btn.disabled = false; return; }
       await updateDoc(doc(db, "users", S.u.uid), Object.fromEntries(ch));
       aud({ action: "profile.updated", targetType: "user", targetId: S.u.uid, summary: "Updated " + ch.map(([k]) => label(k)).join(", "), before: Object.fromEntries(ch.map(([k]) => [k, S.prof[k] || ""])), after: Object.fromEntries(ch) });
-      await reload(); toast("Profile saved.");
+      S.profEdit = false; await reload(); toast("Profile saved.");
     }
     if (e.target.id === "ef") {
       const P = S.prof, sch = S.schos.find(x => x.id === f.schoId);
@@ -527,12 +534,12 @@ document.addEventListener("change", async e => {
 });
 
 
-/* ---------- Exam retake: one more application after a failed result (limit: MAX_EXAM) ---------- */
+/* ---------- Exam retake: one more application after a failed result (limit: maxExam()) ---------- */
 document.addEventListener("click", async e => {
   if (!e.target.closest("[data-retake]")) return;
   const A = a(), n = examTry();
-  if (!A || resultOut() !== "failed" || n >= MAX_EXAM) return;
-  const sure = await ask("Retake the exam?", [], "Yes, apply again", `<p class="note warn">This is attempt ${n + 1} of ${MAX_EXAM}${n + 1 >= MAX_EXAM ? ", your last one" : ""}. Choose your new exam date. An admin has to approve it again.</p>${schedFields()}`);
+  if (!A || resultOut() !== "failed" || n >= maxExam()) return;
+  const sure = await ask("Retake the exam?", [], "Yes, apply again", `<p class="note warn">This is attempt ${n + 1} of ${maxExam()}${n + 1 >= maxExam() ? ", your last one" : ""}. Choose your new exam date. An admin has to approve it again.</p>${schedFields()}`);
   if (!sure) return;
   const badS = schedBad(sure); if (badS) { toast(badS); return; }
   let held = false;
@@ -544,11 +551,11 @@ document.addEventListener("click", async e => {
       exam: { status: "pending", reason: "", form: { ...A.exam.form, examDate: sure.examDate, examTime: sure.examTime, examLocation: sure.examLocation.trim() } },
       schedule: null,
       result: { status: "awaiting", published: false },
-      history: arrayUnion(entry("student", `Applied to retake the exam (attempt ${n + 1} of ${MAX_EXAM})`))
+      history: arrayUnion(entry("student", `Applied to retake the exam (attempt ${n + 1} of ${maxExam()})`))
     });
     held = false;
-    aud({ action: "exam_app.retake", targetType: "application", targetId: S.u.uid, summary: `Applied to retake the exam (attempt ${n + 1} of ${MAX_EXAM})`, before: { attempt: n }, after: { attempt: n + 1 } });
-    await notify(`Your retake application (attempt ${n + 1} of ${MAX_EXAM}) was sent and is pending review.`);
+    aud({ action: "exam_app.retake", targetType: "application", targetId: S.u.uid, summary: `Applied to retake the exam (attempt ${n + 1} of ${maxExam()})`, before: { attempt: n }, after: { attempt: n + 1 } });
+    await notify(`Your retake application (attempt ${n + 1} of ${maxExam()}) was sent and is pending review.`);
     await reload(); toast("Retake application sent.");
   } catch (err) { console.error(err); if (held) await releaseSeat(sure); toast("Failed: " + (err.code || err.message)); }
 });
@@ -630,6 +637,8 @@ document.addEventListener("click", async e => {
   if (!r) return;
   const bad = schedBad(r); if (bad) { toast(bad); return; }
   if (slotId(r.examDate, r.examTime, r.examLocation) === slotId(cur.examDate, cur.examTime, cur.examLocation)) { toast("That is your current schedule."); return; }
+  const left = 2 - (A.reschedCount || 0);
+  if (!await ask("Are you sure you want to reschedule?", [], "Yes, send request", `<dl class="sum"><dt>Current schedule</dt><dd>${esc(cur.examDate)} · ${esc(timeLabel(cur.examTime))}, ${esc(cur.examLocation)}</dd><dt>New schedule</dt><dd>${esc(r.examDate)} · ${esc(timeLabel(r.examTime))}, ${esc(r.examLocation.trim())}</dd><dt>Reason</dt><dd>${esc(r.reason.trim())}</dd></dl><p class="note warn">Your current schedule stays until the admin approves the new one. You can send ${left} reschedule request${left === 1 ? "" : "s"} in total, including this one.</p>`)) return;
   try {
     await updateDoc(doc(db, "applications", S.u.uid), {
       reschedule: { examDate: r.examDate, examTime: r.examTime, examLocation: r.examLocation.trim(), reason: r.reason.trim(), status: "pending", at: Date.now() },
@@ -647,14 +656,15 @@ document.addEventListener("submit", async e => {
   if (e.target.id !== "rf") return;
   e.preventDefault();
   const sa = Object.values(S.sapps).find(m => m.status === "approved"); if (!sa) return;
-  const gwa = +new FormData(e.target).get("gwa"), file = e.target.elements.file.files[0], btn = e.target.querySelector("button"), t = curTerm(), id = S.u.uid + "_" + t.id;
+  const gwa = +new FormData(e.target).get("gwa"), failed = +new FormData(e.target).get("failed"), file = e.target.elements.file.files[0], btn = e.target.querySelector("button"), t = curTerm(), id = S.u.uid + "_" + t.id;
   if (!(gwa >= 60 && gwa <= 100)) { toast("Enter a GWA between 60 and 100."); return; }
+  if (!(Number.isInteger(failed) && failed >= 0 && failed <= 30)) { toast("Enter how many subjects you failed (0 if none)."); return; }
   const bad = file ? await checkFile(file) : "Choose your grade report."; if (bad) { toast(bad); return; }
   btn.disabled = true;
   try {
     const path = `${S.u.uid}/renewal/${t.id}-${Date.now()}.${extOf(file)}`;
     await uploadPrivate(path, file);
-    await setDoc(doc(db, "renewals", id), { uid: S.u.uid, schoId: sa.schoId, schoName: sa.schoName, name: sa.name, email: sa.email, term: t.id, termLabel: t.label, gwa, file: { path, name: file.name }, status: "submitted", submittedAt: serverTimestamp() });
+    await setDoc(doc(db, "renewals", id), { uid: S.u.uid, schoId: sa.schoId, schoName: sa.schoName, name: sa.name, email: sa.email, term: t.id, termLabel: t.label, gwa, failed, file: { path, name: file.name }, status: "submitted", submittedAt: serverTimestamp() });
     aud({ action: "renewal.submitted", targetType: "renewal", targetId: id, summary: `Submitted renewal for ${t.label}` });
     await reload(); toast("Renewal sent. The admin will review it.");
   } catch (er) { console.error(er); toast("Failed: " + (er.code || er.message)); }
@@ -665,4 +675,10 @@ document.addEventListener("submit", async e => {
 document.addEventListener("click", e => {
   const b = e.target.closest("[data-bank-edit],[data-bank-cancel]"); if (!b) return;
   S.bankEdit = b.hasAttribute("data-bank-edit"); render();
+});
+
+/* ---------- Profile details: locked until the student presses Edit ---------- */
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-prof-edit],[data-prof-cancel]"); if (!b) return;
+  S.profEdit = b.hasAttribute("data-prof-edit"); render();
 });

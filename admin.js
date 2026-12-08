@@ -1,5 +1,5 @@
 import { auth, db } from "./firebase-config.js";
-import { esc, tag, when, toast, ask, entry, cap, peso, meets, reqText, tiersOf, coverage, coverText, levelText, durText, lastBase, syStart, curTerm, renewalOpen, amountText, coverFull } from "./core.js";
+import { esc, tag, when, toast, ask, entry, cap, peso, meets, reqText, tiersOf, coverage, coverText, levelText, durText, lastBase, syStart, curTerm, renewalOpen, amountText, coverFull, BACKGROUNDS, MAX_FAILED_SUBJECTS } from "./core.js";
 import { stageAudit, logAudit } from "./audit.js";
 import { signedUrl } from "./files.js";
 import { icon } from "./icons.js";
@@ -132,9 +132,9 @@ const pages = {
         const s = S.schos.find(x => x.id === a.schoId), miss = s ? meets(s, a.form) : [];
         return [`<b>${esc(a.name)}</b><br><small>${esc(a.email)}</small>`, esc(a.schoName), `${esc(a.form.gwa)}% · ₱${(+a.form.income).toLocaleString()}<br><small>${esc(a.form.course)} · ${esc(coverText(a.form.coverage ?? (s ? coverage(s, a.form.gwa) : 0)))}</small>`,
           miss.length ? tag("Not qualified") + `<br><small>${esc(miss.join("; "))}</small>` : tag("Qualified"),
-          tag(cap(a.status)) + (a.probation ? " " + tag("Probation") : "") + (a.reason ? `<br><small>${esc(a.reason)}</small>` : ""),
+          tag(cap(a.status)) + (a.probation ? " " + tag("Probation") : "") + (a.failedTotal ? `<br><small>${a.failedTotal} of ${MAX_FAILED_SUBJECTS} failed subjects</small>` : "") + (a.reason ? `<br><small>${esc(a.reason)}</small>` : ""),
           a.status === "pending" ? btn("sok", a.id, "Approve") + btn("sno", a.id, "Reject", "bad")
-            : a.status === "approved" ? btn("payout", a.id, "Send payout") + btn("srevoke", a.id, "Revoke", "bad") + (paidOf(a.id) ? `<br><small>${esc(peso(paidOf(a.id)))} sent</small>` : "") : ""];
+            : a.status === "approved" ? btn("payout", a.id, "Send payout") + btn("srevoke", a.id, "Revoke", "bad") + btn("sstop", a.id, "Stopped / End", "alt") + (paidOf(a.id) ? `<br><small>${esc(peso(paidOf(a.id)))} sent</small>` : "") : ""];
       }), ["Pending", "Approved", "Probation", "Ended", "Completed", "Rejected"]));
   },
   payouts() {
@@ -173,7 +173,7 @@ const pages = {
   res() {
     const ok = S.apps.filter(a => a.exam.status === "approved" && a.schedule);
     return card("Examination results", `<p>${btn("rescsv", "", "Export CSV", "alt")}</p>` + table(["Applicant", "Exam schedule", "Result", "Published", "Actions"], ok.map(a => [nm(a), schedCell(a), tag(resStat(a)), a.result.published ? tag("Published") : tag("Draft"),
-      a.result.published ? "" : btn("pass", a.id, "Pass") + btn("fail", a.id, "Fail", "bad") + (a.result.status !== "awaiting" ? btn("pubres", a.id, "Publish") : "")]), ["Awaiting", "Passed", "Failed"]));
+      a.result.published ? (a.result.status === "failed" && (a.examAttempt || 1) >= 2 + (a.examBonus || 0) ? btn("xtra", a.id, "Allow another attempt", "alt") : "") : btn("pass", a.id, "Pass") + btn("fail", a.id, "Fail", "bad") + (a.result.status !== "awaiting" ? btn("pubres", a.id, "Publish") : "")]), ["Awaiting", "Passed", "Failed"]));
   },
   docs() {
     if (docUser) return docDetail(docUser);
@@ -199,7 +199,7 @@ const pages = {
     const t = curTerm(), ST = { submitted: "Submitted", approved: "Renewed", probation: "Probation", ended: "Ended", returned: "Returned" };
     const missing = S.sapps.filter(a => a.status === "approved" && renewalOpen(S.apps.find(x => x.id === a.uid)?.exam?.form, a.createdAt?.seconds ? new Date(a.createdAt.seconds * 1000) : null) && !S.ren.some(r => r.id === a.uid + "_" + t.id));
     return card("Renewal requests", `<p class="note">Scholars send their grade report every semester. If the verified GWA is at least the scholarship's minimum, the scholarship is renewed. If it is lower, the scholar goes on probation for one semester. A second low GWA ends the scholarship and returns the slot.</p>`
-      + table(["Scholar", "Term", "GWA typed", "Grade report", "Status", "Action"], S.ren.map(r => [`<b>${esc(r.name)}</b><br><small>${esc(r.email)}</small>`, esc(r.termLabel), esc(r.gwa) + "%",
+      + table(["Scholar", "Term", "GWA typed", "Grade report", "Status", "Action"], S.ren.map(r => [`<b>${esc(r.name)}</b><br><small>${esc(r.email)}</small>`, esc(r.termLabel), esc(r.gwa) + "%" + `<br><small>${esc(r.failed ?? 0)} failed subject(s)</small>`,
         `<a href="#" data-file="${esc(r.file?.path || "")}" data-doc="${esc(r.id)}">${esc(r.file?.name || "Open")}</a>`,
         tag(ST[r.status] || r.status) + (r.verifiedGwa ? `<br><small>Verified ${esc(r.verifiedGwa)}%</small>` : "") + (r.note ? `<br><small>${esc(r.note)}</small>` : ""),
         r.status === "submitted" ? btn("rview", r.id, "Review") + btn("rret", r.id, "Return", "alt") : ""]), ["Submitted", "Renewed", "Probation", "Ended", "Returned"]))
@@ -312,7 +312,7 @@ function reviewEnroll(id) {
   d.innerHTML = `<div class="dlg"><h3>Enrollment review</h3>
     <div class="cols2"><div><h4>Personal</h4><dl class="sum">${row("Name", f.name)}${row("Birthdate", f.birthdate)}${row("Mobile", f.phone)}${row("Address", f.address)}</dl>
     <h4>Household</h4><dl class="sum">${row("Annual income", f.income ? "₱" + (+f.income).toLocaleString() : "")}${row("Guardian", f.guardian)}${row("Guardian mobile", f.guardianPhone)}</dl></div>
-    <div><h4>Academic</h4><dl class="sum">${row("School", f.school)}${row("Strand", f.strand)}${row("LRN", f.lrn)}${row("Course", f.course)}${row("Level", levelText(f))}${row("Scholarship coverage", durText(f))}${row("GWA", f.gwa ? f.gwa + "%" : "")}</dl>
+    <div><h4>Academic</h4><dl class="sum">${row("School", f.school)}${row("Strand", f.strand)}${row("LRN", f.lrn)}${row("High school", BACKGROUNDS[f.background])}${row("Course", f.course)}${row("Level", levelText(f))}${row("Scholarship coverage", durText(f))}${row("GWA", f.gwa ? f.gwa + "%" : "")}</dl>
     <h4>Documents</h4><ul class="plain files">${(e.files || []).map(x => `<li><a href="#" data-file="${esc(x.path)}" data-doc="${esc(e.id)}">${esc(x.label)}</a> <small>${esc(x.name)}</small></li>`).join("") || "<li>No files</li>"}</ul></div></div>
     ${pending ? "" : `<p class="note">${esc(cap(e.status))}${e.reviewedBy ? " by " + esc(e.reviewedBy) : ""}${e.reason ? ". Reason: " + esc(e.reason) : ""}</p>`}
     <div class="acts"><button class="alt" data-x="close">Close</button>${pending ? `<button class="bad" data-x="declined">Decline</button><button data-x="approved">Approve</button>` : ""}${locked ? `<button data-x="bonus">Allow another attempt</button>` : ""}</div></div>`;
@@ -432,8 +432,8 @@ async function autoScholar(uid) {
   const form = { gwa: +f.gwa, income: +f.income || 0, course: f.course || "", school: f.school || "", coverage: coverage(s, f.gwa) };
   const miss = meets(s, form), taken = S.sapps.filter(y => y.schoId === s.id && y.status === "approved").length, full = !!s.slots && taken >= s.slots;
   const scholar = !miss.length && !full, now = serverTimestamp(), batch = writeBatch(db);
-  const msg = scholar ? `Your documents are verified. You qualified for ${s.name} (${coverText(form.coverage)}), so you are now a scholar.`
-    : miss.length ? `Your documents are verified, but you did not meet the requirements for ${s.name} (${miss.join("; ")}).` : `Your documents are verified, but all slots for ${s.name} are filled.`;
+  const msg = scholar ? `Your documents are verified. You qualified for ${s.name} (${coverText(form.coverage)}), so you are now a scholar. Add your bank account in Profile so you can receive your payouts.`
+    : miss.length ? `Your documents are verified, but you did not meet the requirements for ${s.name} (${miss.join("; ")}). You can apply for another scholarship you qualify for in Browse Scholarships.` : `Your documents are verified, but all slots for ${s.name} are filled. You can apply for another scholarship in Browse Scholarships.`;
   if (scholar) {
     batch.set(doc(db, "scholarshipApps", `${uid}_${s.id}`), { uid, schoId: s.id, schoName: s.name, name: A.name, email: A.email, form, status: "approved", reason: "", auto: true, reviewedBy: "Automatic (documents verified)", createdAt: now, history: [entry("system", `Automatically approved for ${s.name} after the documents were verified`)] });
     batch.update(doc(db, "scholarships", s.id), { filled: taken + 1 });
@@ -451,23 +451,26 @@ async function reviewRenewal(R, patch, msg, action) {
   stageAudit(batch, { action, targetType: "renewal", targetId: R.id, summary: `${R.name}: ${R.termLabel} ${patch.status}`.slice(0, 300), role: "admin" });
   try { await batch.commit(); mailIt(R.email, msg); await load(); toast("Saved."); } catch (er) { console.error(er); toast("Failed: " + (er.code || er.message)); }
 }
-async function decideRenewal(R, g, note) {
+async function decideRenewal(R, g, note, failed = 0) {
   const s = S.schos.find(x => x.id === R.schoId), sa = S.sapps.find(x => x.uid === R.uid && x.schoId === R.schoId);
   if (!sa || sa.status !== "approved") { toast("This student is no longer an active scholar."); return; }
   const min = s ? tiersOf(s).t25 : 75, now = serverTimestamp(), batch = writeBatch(db);
-  const out = g >= min ? "approved" : sa.probation ? "ended" : "probation";
+  const fails = Math.max(0, Math.round(+failed || 0)), total = (sa.failedTotal || 0) + fails, over = total >= MAX_FAILED_SUBJECTS, low = g < min;
+  /* Failing too many subjects ends the scholarship. A low GWA or any failed subject means probation; a second strike ends it. */
+  const out = over ? "ended" : low ? (sa.probation ? "ended" : "probation") : fails > 0 ? "probation" : "approved";
   const msg = out === "approved" ? `Your scholarship was renewed for ${R.termLabel}. Verified GWA: ${g}%.`
-    : out === "probation" ? `Your GWA (${g}%) is below the minimum of ${min}%. You are on probation for the next semester. Raise your GWA to keep your scholarship.`
+    : out === "probation" ? (low ? `Your GWA (${g}%) is below the minimum of ${min}%.` : `You failed ${fails} subject${fails === 1 ? "" : "s"} this semester (${total} of ${MAX_FAILED_SUBJECTS} allowed in total).`) + " You are on probation for the next semester. Pass all subjects and keep your GWA at or above the minimum to keep your scholarship."
+    : over ? `You have failed ${total} subjects in total, which reaches the limit of ${MAX_FAILED_SUBJECTS}, so your scholarship has ended.`
     : `Your GWA (${g}%) is still below the minimum of ${min}% after probation, so your scholarship has ended.`;
-  batch.update(doc(db, "renewals", R.id), { status: out, verifiedGwa: g, note, reviewedBy: S.u.email, reviewedAt: now });
-  if (out === "approved") batch.update(doc(db, "scholarshipApps", sa.id), { probation: false, lastRenewal: R.term, "form.gwa": g, "form.coverage": s ? coverage(s, g) : 0 });
-  else if (out === "probation") batch.update(doc(db, "scholarshipApps", sa.id), { probation: true, lastRenewal: R.term });
+  batch.update(doc(db, "renewals", R.id), { status: out, verifiedGwa: g, verifiedFailed: fails, note, reviewedBy: S.u.email, reviewedAt: now });
+  if (out === "approved") batch.update(doc(db, "scholarshipApps", sa.id), { probation: false, lastRenewal: R.term, failedTotal: total, "form.gwa": g, "form.coverage": s ? coverage(s, g) : 0 });
+  else if (out === "probation") batch.update(doc(db, "scholarshipApps", sa.id), { probation: true, lastRenewal: R.term, failedTotal: total });
   else {
-    batch.update(doc(db, "scholarshipApps", sa.id), { status: "ended", probation: false, reason: `GWA ${g}% below ${min}% after probation (${R.termLabel})`, endedAt: now });
+    batch.update(doc(db, "scholarshipApps", sa.id), { status: "ended", probation: false, failedTotal: total, reason: over ? `Failed ${total} subjects in total, limit ${MAX_FAILED_SUBJECTS} (${R.termLabel})` : `GWA ${g}% below ${min}% after probation (${R.termLabel})`, endedAt: now });
     if (s) batch.update(doc(db, "scholarships", s.id), { filled: S.sapps.filter(y => y.schoId === s.id && y.status === "approved" && y.id !== sa.id).length });
   }
   batch.set(doc(collection(db, "notifications")), { uid: R.uid, text: msg + (note ? " Note: " + note : ""), ts: now });
-  stageAudit(batch, { action: "renewal." + out, targetType: "renewal", targetId: R.id, summary: `${R.name}: ${R.termLabel}, GWA ${g}, ${out}`.slice(0, 300), after: { gwa: g, min, out }, role: "admin" });
+  stageAudit(batch, { action: "renewal." + out, targetType: "renewal", targetId: R.id, summary: `${R.name}: ${R.termLabel}, GWA ${g}, ${fails} failed, ${out}`.slice(0, 300), after: { gwa: g, min, failed: fails, failedTotal: total, out }, role: "admin" });
   try { await batch.commit(); mailIt(R.email, msg); await load(); toast(out === "approved" ? "Scholarship renewed." : out === "probation" ? "Scholar is now on probation." : "Scholarship ended and the slot was returned."); }
   catch (er) { console.error(er); toast("Failed: " + (er.code || er.message) + ". Nothing was changed."); }
 }
@@ -560,7 +563,7 @@ async function sAct(x, status, reason) {
   try {
     await updateDoc(doc(db, "scholarshipApps", x.id), { status, reason, reviewedBy: S.u.email, history: arrayUnion(entry(S.u.email, `Scholarship application ${status}`)) });
     if (status === "approved" || x.status === "approved") { const s = S.schos.find(y => y.id === x.schoId); if (s) await updateDoc(doc(db, "scholarships", s.id), { filled: S.sapps.filter(y => y.schoId === s.id && (y.id === x.id ? status : y.status) === "approved").length }); }
-    const msg = `Your application for ${x.schoName} was ${status}.` + (reason ? " Reason: " + reason : "");
+    const msg = (status === "ended" ? `Your scholarship (${x.schoName}) has ended.` : `Your application for ${x.schoName} was ${status}.`) + (reason ? " Reason: " + reason : "");
     await addDoc(collection(db, "notifications"), { uid: x.uid, text: msg, ts: serverTimestamp() });
     mailIt(x.email, msg);
     aud("scholarship_app." + status, "scholarshipApp", x.id, `${x.name}: ${x.schoName} ${status}`, { reason });
@@ -610,12 +613,14 @@ document.addEventListener("click", async e => {
       return;
     }
     const s = S.schos.find(x => x.id === R.schoId), sa = S.sapps.find(x => x.uid === R.uid && x.schoId === R.schoId), min = s ? tiersOf(s).t25 : 75;
-    const r = await ask("Review renewal · " + R.name, [{ k: "gwa", label: "GWA shown in the grade report (%)", v: String(R.gwa), req: 1 }, { k: "note", label: "Note to the student (optional)", area: 1 }], "Apply result",
-      `<p class="note">${esc(R.termLabel)}. The student typed <b>${esc(R.gwa)}%</b>. Minimum to keep the scholarship: <b>${min}%</b>.${sa?.probation ? " The student is already on probation, so a GWA below the minimum ends the scholarship." : ""}</p><p><a href="#" data-file="${esc(R.file?.path || "")}" data-doc="${esc(R.id)}">Open the grade report</a></p>`);
+    const r = await ask("Review renewal · " + R.name, [{ k: "gwa", label: "GWA shown in the grade report (%)", v: String(R.gwa), req: 1 }, { k: "failed", label: "Subjects failed or with INC in the grade report", v: String(R.failed ?? 0), req: 1 }, { k: "note", label: "Note to the student (optional)", area: 1 }], "Apply result",
+      `<p class="note">${esc(R.termLabel)}. The student typed <b>${esc(R.gwa)}%</b> and <b>${esc(R.failed ?? 0)}</b> failed subject(s). Minimum GWA to keep the scholarship: <b>${min}%</b>. Failed subjects so far: <b>${sa?.failedTotal || 0} of ${MAX_FAILED_SUBJECTS}</b> (reaching ${MAX_FAILED_SUBJECTS} ends the scholarship).${sa?.probation ? " The student is already on probation, so a GWA below the minimum ends the scholarship." : ""}</p><p><a href="#" data-file="${esc(R.file?.path || "")}" data-doc="${esc(R.id)}">Open the grade report</a></p>`);
     if (!r) return;
     const g = +String(r.gwa).replace(",", ".");
     if (!(g >= 60 && g <= 100)) { toast("Enter a GWA between 60 and 100."); return; }
-    await decideRenewal(R, g, r.note.trim());
+    const nf = +String(r.failed).trim();
+    if (!(Number.isInteger(nf) && nf >= 0 && nf <= 30)) { toast("Enter the number of failed subjects (0 if none)."); return; }
+    await decideRenewal(R, g, r.note.trim(), nf);
     return;
   }
   if (k === "rescsv") { exportResults(); return; }
@@ -626,6 +631,17 @@ document.addEventListener("click", async e => {
     const batch = writeBatch(db); diffs.forEach(([s, n]) => batch.update(doc(db, "scholarships", s.id), { filled: n }));
     stageAudit(batch, { action: "scholarships.recounted", targetType: "scholarship", targetId: "all", summary: `Recounted slots for ${diffs.length} scholarships`, role: "admin" });
     try { await batch.commit(); await load(); toast("Slot counts fixed."); } catch (er) { console.error(er); toast("Failed: " + (er.code || er.message)); }
+    return;
+  }
+  if (k === "xtra") {
+    const r = await ask("Allow another exam attempt?", [{ k: "r", label: "Reason (required)", area: 1, req: 1 }], "Allow", `<p class="note">${esc(A.name)} used all ${2 + (A.examBonus || 0)} exam attempts. This gives one more retake and is recorded in the audit log.</p>`);
+    if (r) act(id, { examBonus: (A.examBonus || 0) + 1 }, "Extra exam attempt allowed: " + r.r.trim(), "The scholarship office allowed you one more exam attempt. Open Apply for Exam and press Apply to retake the exam.");
+    return;
+  }
+  if (k === "sstop") {
+    const x = S.sapps.find(v => v.id === id); if (!x || x.status !== "approved") return;
+    const r = await ask("End scholarship · " + x.name, [{ k: "r", label: "Reason (required). Example: stopped studying, transferred, dropped out.", area: 1, req: 1 }], "Continue");
+    if (r && await ask("Are you sure you want to end this scholarship?", [], "Yes, end it", `<p class="note warn">${esc(x.name)} stops receiving payouts, the slot is returned, and the student cannot apply again.</p>`)) sAct(x, "ended", r.r.trim());
     return;
   }
   if (k === "srevoke") {
@@ -691,7 +707,7 @@ document.addEventListener("click", async e => {
       { k: "slots", label: "Number of slots (blank = unlimited)", v: s.slots || "" },
       { k: "amount", label: "Amount ₱ per semester at 100% coverage (blank = not shown)", v: s.amount || "" },
       { k: "deadline", label: "Deadline", type: "date", v: s.deadline }
-    ], "Save");
+    ], "Save", `<p class="note">To give only a full scholarship, set all four GWA levels to the same number. Example: 92, 92, 92, 92 means a student needs a GWA of 92 to get the 100% grant, and anyone below 92 is not eligible. This number is also the minimum GWA a scholar must keep every semester.</p>`);
     if (r) {
       const tr = { t25: +r.t25, t50: +r.t50, t75: +r.t75, t100: +r.t100 }, tv = Object.values(tr);
       if (tv.some(v => !(v >= 0 && v <= 100)) || tv.some((v, i) => i && v < tv[i - 1])) { toast("GWA levels must be between 0 and 100 and go up: 25% ≤ 50% ≤ 75% ≤ 100%."); return; }

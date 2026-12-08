@@ -108,3 +108,9 @@ export const renewalOpen = (form, approvedAt) => curTerm().id >= firstRenewalTer
 /* Scholarship amount: the admin sets the amount per semester at 100% coverage. The student gets that amount times their coverage. */
 export const amountText = (s, pct) => s?.amount && pct ? `${peso(+s.amount * pct / 100)} per semester` : "";
 export const coverFull = (s, pct) => coverText(pct) + (amountText(s, pct) ? " · " + amountText(s, pct) : "");
+
+/* Where the student finished high school. Students from before K-12 (no Senior High School) and ALS graduates are accepted too. */
+export const BACKGROUNDS = { shs: "Senior High School (K-12)", oldhs: "Old curriculum high school (before K-12)", als: "ALS (Alternative Learning System)" };
+
+/* A scholar who fails this many subjects in total loses the scholarship. Any failed subject puts the scholar on probation. */
+export const MAX_FAILED_SUBJECTS = 3;

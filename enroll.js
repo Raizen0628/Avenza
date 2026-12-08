@@ -3,7 +3,7 @@ import { auth, db } from "./firebase-config.js";
 import { onAuthStateChanged, multiFactor, signOut } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import { doc, getDoc, setDoc, writeBatch, serverTimestamp }
   from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
-import { esc, ask, LEVELS, yearNo, syStart } from "./core.js";
+import { esc, ask, LEVELS, BACKGROUNDS, yearNo, syStart } from "./core.js";
 import { checkFile, uploadPrivate, extOf } from "./files.js";
 import { stageAudit } from "./audit.js";
 
@@ -25,15 +25,16 @@ const STEPS = [
     { k: "phone", label: "Mobile number", type: "tel", ac: "tel", ph: "09123456789", check: v => PHONE.test(v.replace(/\s|-/g, "")) || "Use a Philippine mobile number, like 09123456789." },
     { k: "address", label: "Home address", wide: 1, ac: "street-address", check: v => v.trim().length >= 10 || "Enter your complete address (street, barangay, city)." }
   ] },
-  { title: "Academic", hint: "Use your Senior High School details.", fields: [
-    { k: "school", label: "Senior high school", check: v => v.trim().length >= 3 || "Enter your school name." },
-    { k: "strand", label: "Strand / track", strand: 1, check: v => v.trim().length >= 2 || "Enter your strand or track." },
+  { title: "Academic", hint: "Use the details of your last school. ALS graduates can use the rating on their certificate.", fields: [
+    { k: "background", label: "Where did you finish high school?", select: Object.entries(BACKGROUNDS), check: v => v ? true : "Choose where you finished high school." },
+    { k: "school", label: "School you graduated from", check: v => v.trim().length >= 3 || "Enter your school name." },
+    { k: "strand", label: "Strand / track", strand: 1, when: d => (d.background || "shs") === "shs", check: v => v.trim().length >= 2 || "Enter your strand or track." },
     { k: "lrn", label: "LRN (optional)", ph: "12 digits", check: v => !v || /^\d{12}$/.test(v) || "An LRN has exactly 12 digits." },
     { k: "course", label: "Course (first choice, or your current course)", check: v => v.trim().length >= 3 || "Enter the course you plan to take." },
-    { k: "level", label: "Current level", select: Object.entries(LEVELS), check: v => v ? true : "Choose your current level." },
+    { k: "level", label: "Current level", select: Object.entries(LEVELS), check: v => !v ? "Choose your current level." : v === "shs" && (S.data.background || "shs") !== "shs" ? "You did not take Senior High School, so choose incoming college or your college year." : true },
     { k: "courseYears", label: "How many years is your course?", select: [[2, "2 years"], [3, "3 years"], [4, "4 years (most courses)"], [5, "5 years"], [6, "6 years"]], when: d => yearNo(d.level) > 0,
       check: v => !v ? "Choose how many years your course is." : +v < yearNo(S.data.level) ? "Your course cannot be shorter than your current year." : true },
-    { k: "gwa", label: "Latest GWA (%) (Grade 12 first semester, or your last college semester)", type: "number", step: "0.01", check: v => num(v, 60, 100) || "Enter a GWA between 60 and 100." }
+    { k: "gwa", label: "Latest GWA or general average (%)", type: "number", step: "0.01", check: v => num(v, 60, 100) || "Enter a GWA between 60 and 100." }
   ] },
   { title: "Household", hint: "Used only to check scholarship eligibility.", fields: [
     { k: "income", label: "Annual household income (₱)", type: "number", check: v => num(v, 0, 100000000) || "Enter a number, or 0 if none." },
@@ -46,7 +47,7 @@ const STEPS = [
 const DOCS = [
   { key: "idFront", label: "Valid ID (front)" },
   { key: "idBack", label: "Valid ID (back)" },
-  { key: "proof", label: "Grade report (photo or PDF showing your GWA)" },
+  { key: "proof", label: "Grade report, Form 138, or ALS certificate (showing your GWA or rating)" },
   { key: "incomeProof", label: "Proof of annual household income (ITR, BIR or barangay certificate)" }
 ];
 
@@ -111,6 +112,7 @@ function form() {
   if (st.fields) $("enf").addEventListener("input", e => {
     const n = e.target.name; if (!n) return;
     if (n === "strandPick") { S.data.strandPick = e.target.value; S.data.strand = e.target.value === "Other" ? "" : e.target.value; clearErr("strand"); form(); $("f-strand")?.focus(); return; }
+    if (n === "background") { S.data.background = e.target.value; clearErr(n); form(); return; }
     if (n === "level") { S.data.level = e.target.value; if (!yearNo(S.data.level)) S.data.courseYears = ""; clearErr(n); form(); return; }
     S.data[n] = e.target.value; clearErr(n);
   });
@@ -142,7 +144,7 @@ const docRow = d => {
 function review() {
   const d = S.data, row = (l, v) => `<dt>${l}</dt><dd>${esc(v || "-")}</dd>`;
   return `<dl class="sum">${row("Name", d.name)}${row("Birthdate", d.birthdate)}${row("Mobile", d.phone)}${row("Address", d.address)}
-    ${row("School", d.school)}${row("Strand", d.strand)}${row("LRN", d.lrn)}${row("Course", d.course)}${row("Level", LEVELS[d.level])}${yearNo(d.level) ? row("Course length", d.courseYears ? d.courseYears + " years" : "") : ""}${row("GWA", d.gwa ? d.gwa + "%" : "")}
+    ${row("High school", BACKGROUNDS[d.background])}${row("School", d.school)}${row("Strand", d.strand)}${row("LRN", d.lrn)}${row("Course", d.course)}${row("Level", LEVELS[d.level])}${yearNo(d.level) ? row("Course length", d.courseYears ? d.courseYears + " years" : "") : ""}${row("GWA", d.gwa ? d.gwa + "%" : "")}
     ${row("Annual income", d.income !== "" ? "₱" + (+d.income).toLocaleString() : "")}${row("Guardian", d.guardian)}${row("Guardian mobile", d.guardianPhone)}
     ${DOCS.map(x => row(x.label, S.files[x.key]?.name || S.prev[x.key]?.name)).join("")}</dl>
     <label class="chk"><input type="checkbox" id="ack"> I confirm that everything above is true and the documents are mine. I understand that false information can disqualify me. I also agree that Avenza and the scholarship office may collect and process my personal data, IDs, income proof and bank details for this scholarship, as stated in the Data Privacy Act of 2012.</label>`;
@@ -186,6 +188,7 @@ async function onSubmit(e) {
     }
     const payload = Object.fromEntries(Object.entries(S.data).map(([k, v]) => [k, typeof v === "string" ? v.trim() : v]));
     delete payload.strandPick;
+    if (payload.background && payload.background !== "shs") payload.strand = payload.background === "oldhs" ? "Not applicable (old curriculum)" : "Not applicable (ALS)";
     if (yearNo(payload.level)) payload.courseYears = +payload.courseYears; else delete payload.courseYears;
     payload.levelSY = syStart(); payload.consent = true;
     payload.phone = payload.phone.replace(/\s|-/g, ""); payload.guardianPhone = payload.guardianPhone.replace(/\s|-/g, "");

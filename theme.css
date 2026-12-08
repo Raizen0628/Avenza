@@ -151,6 +151,10 @@ dl.sum dd { overflow-wrap: anywhere; }
 .fld.wide { grid-column: 1 / -1; }
 .fld > label { font-size: .8rem; font-weight: 600; }
 .fld input { width: 100%; }
+/* Dropdowns in the enrollment form look the same as the text boxes */
+.fld select { width: 100%; background: var(--card); border: 1px solid #cfcade; border-radius: var(--r); font-family: var(--font); font-size: .9rem; color: var(--ink); padding: 10px 12px; }
+.fld select:focus { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px #5e3fc41f; }
+.fld select[aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 3px #b4234f1a; }
 .fld input[aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 3px #b4234f1a; }
 @media (max-width: 560px) { .fgrid { grid-template-columns: 1fr; } }
 .fe { min-height: 1.1em; color: var(--bad); font-size: .78rem; }
