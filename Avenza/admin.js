@@ -110,7 +110,7 @@ const pages = {
   schos() {
     const used = s => S.sapps.filter(a => a.schoId === s.id && a.status === "approved").length;
     return `<p><button class="btn" data-a="newsch">+ New scholarship</button></p>` + card("Scholarships", table(["Scholarship", "Requirements", "Deadline · Slots", "Status", "Actions"],
-      S.schos.map(s => [`<b>${esc(s.name)}</b><br><small>${esc(s.provider)}</small>`, esc(reqText(s)), `${esc(s.deadline || "No deadline")}${s.slots ? ` · ${used(s)} / ${s.slots} filled` : ""}`, tag(s.status === "open" ? "Open" : "Closed"), btn("editsch", s.id, "Edit", "alt") + btn("togsch", s.id, s.status === "open" ? "Close" : "Open")])));
+      S.schos.map(s => [`<b>${esc(s.name)}</b><br><small>${esc(s.provider)}</small>`, esc(reqText(s)), `${esc(s.deadline || "No deadline")}${s.slots ? ` · ${used(s)} / ${s.slots} filled (${Math.max(0, s.slots - used(s))} left)` : ""}`, tag(s.status === "open" ? "Open" : "Closed"), btn("editsch", s.id, "Edit", "alt") + btn("togsch", s.id, s.status === "open" ? "Close" : "Open")])));
   },
   sapps() {
     return card("Scholarship applications", table(["Applicant", "Scholarship", "GWA · Income · Course", "Auto-check", "Status", "Actions"],
@@ -185,6 +185,7 @@ const paidOf = id => (S.pay || []).filter(p => p.appId === id).reduce((n, p) => 
 const ENROLL_MAX = 3; /* keep in sync with enroll.js and firestore.rules */
 const aud = (action, targetType, targetId, summary, o = {}) =>
   logAudit({ action, targetType, targetId, summary, role: "admin", ...o }).catch(e => console.warn("Audit not written:", e));
+const wkend = iso => [0, 6].includes(new Date(iso + "T00:00:00").getDay());
 const flat = o => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.replace(/\./g, "_"), v]));
 const FLD = [["name", "Name"], ["provider", "Provider"], ["description", "Description"], ["maxIncome", "Max income"], ["slots", "Slots"], ["deadline", "Deadline"]];
 const diff = (o, n) => [...FLD.map(([k, l]) => [l, o[k], n[k]]), ...[25, 50, 75, 100].map(p => [`GWA for ${p}%`, tiersOf(o)["t" + p], n.tiers["t" + p]])]
@@ -347,6 +348,30 @@ function render() {
   $("view").innerHTML = pages[page]();
 }
 
+/* Pass or fail is published immediately. A student who passed and qualifies for the scholarship they chose becomes a scholar automatically (one atomic write, slot count updated). */
+async function recordResult(A, res) {
+  const f = A.exam.form || {}, now = serverTimestamp(), batch = writeBatch(db), passed = res === "passed";
+  const s = passed && f.schoId ? S.schos.find(x => x.id === f.schoId) : null;
+  const form = { gwa: +f.gwa, income: +f.income || 0, course: f.course || "", school: f.school || "", coverage: s ? coverage(s, f.gwa) : 0 };
+  const miss = s ? meets(s, form) : [];
+  const taken = s ? S.sapps.filter(y => y.schoId === s.id && y.status === "approved").length : 0;
+  const full = !!s && !!s.slots && taken >= s.slots;
+  const hasOther = S.sapps.some(y => y.uid === A.id && y.status !== "rejected");
+  const scholar = !!s && !miss.length && !full && !hasOther;
+  let msg = passed ? "Your exam result is out: you passed. Document submission is now open." : "Your exam result is out: you did not pass. Check Application Status.";
+  if (passed && s) msg += scholar ? ` You qualified for ${s.name} (${coverText(form.coverage)}), so you are now a scholar.` : miss.length ? ` You did not meet the requirements for ${s.name} (${miss.join("; ")}).` : full ? ` All slots for ${s.name} are filled.` : "";
+  batch.update(doc(db, "applications", A.id), { "result.status": res, "result.published": true, history: arrayUnion(entry(S.u.email, "Exam result published: " + res + (scholar ? ". Automatically approved for " + s.name : ""))) });
+  if (scholar) {
+    batch.set(doc(db, "scholarshipApps", `${A.id}_${s.id}`), { uid: A.id, schoId: s.id, schoName: s.name, name: A.name, email: A.email, form, status: "approved", reason: "", auto: true, reviewedBy: "Automatic (passed exam)", createdAt: now, history: [entry("system", `Automatically approved for ${s.name} after passing the exam`)] });
+    batch.update(doc(db, "scholarships", s.id), { filled: taken + 1 });
+    stageAudit(batch, { action: "scholarship_app.auto_approved", targetType: "scholarshipApp", targetId: `${A.id}_${s.id}`, summary: `${A.name}: auto-approved for ${s.name}`.slice(0, 300), after: form, role: "admin" });
+  }
+  batch.set(doc(collection(db, "notifications")), { uid: A.id, text: msg, ts: now });
+  stageAudit(batch, { action: "exam_result.published", targetType: "application", targetId: A.id, summary: `${A.name}: ${res}`, after: { result: res, scholar }, role: "admin" });
+  try { await batch.commit(); mailIt(A.email, msg); await load(); toast("Result published: " + res + (scholar ? ". Student is now a scholar." : ".")); }
+  catch (er) { console.error(er); toast("Failed: " + (er.code || er.message) + ". Nothing was changed."); }
+}
+
 /* Write a change, log it in history, notify the student. Only reports success if the write worked. */
 async function act(id, changes, log, note) {
   try {
@@ -375,6 +400,7 @@ async function docAct(id, status, reason, note) {
 async function sAct(x, status, reason) {
   try {
     await updateDoc(doc(db, "scholarshipApps", x.id), { status, reason, reviewedBy: S.u.email, history: arrayUnion(entry(S.u.email, `Scholarship application ${status}`)) });
+    if (status === "approved") { const s = S.schos.find(y => y.id === x.schoId); if (s) await updateDoc(doc(db, "scholarships", s.id), { filled: S.sapps.filter(y => y.schoId === s.id && y.status === "approved" && y.id !== x.id).length + 1 }); }
     const msg = `Your application for ${x.schoName} was ${status}.` + (reason ? " Reason: " + reason : "");
     await addDoc(collection(db, "notifications"), { uid: x.uid, text: msg, ts: serverTimestamp() });
     mailIt(x.email, msg);
@@ -413,10 +439,17 @@ document.addEventListener("click", async e => {
   if (k === "paycsv") { exportPayouts(); return; }
   if (k === "chgview") { reviewChange(id); return; }
   if (k === "auditcsv") { exportAudit(); return; }
-  if (k === "approve" && await ask("Are you sure you want to approve this application?", [], "Yes, approve")) act(id, { "exam.status": "approved", "exam.reason": "" }, "Exam application approved", "Your examination application was approved. Your schedule will be posted soon.");
+  if (k === "approve") {
+    const f = A.exam.form || {};
+    if (f.examDate) {
+      if (wkend(f.examDate)) { toast("The chosen date is a weekend. Reject it and ask the student to pick a weekday."); return; }
+      const r = await ask("Approve application", [{ k: "location", label: "Exam location / meeting link", v: S.set.examLocation || "", req: 1 }], "Approve", `<p class="note">${esc(A.name)} chose <b>${esc(f.examDate)} · ${esc(f.examTime)}</b>. Approving confirms this schedule and notifies the student.</p>`);
+      if (r) { const loc = r.location.trim(); act(id, { "exam.status": "approved", "exam.reason": "", schedule: { date: f.examDate, time: f.examTime, location: loc, notes: "", published: true } }, `Exam application approved. Schedule ${f.examDate} ${f.examTime}`, `Your examination application was approved. Your exam is on ${f.examDate} at ${f.examTime}. Location: ${loc}.`); }
+    } else if (await ask("Are you sure you want to approve this application?", [], "Yes, approve")) act(id, { "exam.status": "approved", "exam.reason": "" }, "Exam application approved", "Your examination application was approved. Your schedule will be posted soon.");
+  }
   if (k === "reject") { const r = await ask("Reject application", [{ k: "r", label: "Reason (required)", area: 1, req: 1 }], "Continue"); if (r && await ask("Are you sure you want to reject this application?", [], "Yes, reject", `<p class="note warn">The student will see: ${esc(r.r.trim())}</p>`)) act(id, { "exam.status": "rejected", "exam.reason": r.r.trim() }, "Exam application rejected", "Your examination application was rejected. Reason: " + r.r.trim()); }
-  if (k === "sched") { const v = A.schedule || {}, r = await ask("Exam schedule · " + A.name, [{ k: "date", label: "Date", type: "date", v: v.date, req: 1 }, { k: "time", label: "Time", type: "time", v: v.time, req: 1 }, { k: "location", label: "Location / meeting link", v: v.location, req: 1 }, { k: "notes", label: "Instructions", area: 1, v: v.notes }], "Review"); if (r && await ask(A.schedule ? "Are you sure you want to change the exam schedule?" : "Are you sure you want to publish the exam schedule?", [], "Yes, publish", `<p class="note">${esc(A.name)} will be notified.</p><dl class="sum"><dt>Date</dt><dd>${esc(r.date)}</dd><dt>Time</dt><dd>${esc(r.time)}</dd><dt>Location</dt><dd>${esc(r.location)}</dd></dl>`)) act(id, { schedule: { ...r, published: true } }, A.schedule ? "Exam schedule changed" : "Exam schedule published", A.schedule ? "Your exam schedule was changed. Check Application Status." : "Your exam schedule is published. Check Application Status."); }
-  if ((k === "pass" || k === "fail") && await ask(`Are you sure you want to record ${k === "pass" ? "PASS" : "FAIL"} for ${A.name}?`, [], "Yes, record", `<p class="note">It stays hidden from the student until you publish it.</p>`)) act(id, { "result.status": k === "pass" ? "passed" : "failed" }, "Result recorded: " + (k === "pass" ? "passed" : "failed"));
+  if (k === "sched") { const v = A.schedule || {}, r = await ask("Exam schedule · " + A.name, [{ k: "date", label: "Date", type: "date", v: v.date, req: 1 }, { k: "time", label: "Time", type: "time", v: v.time, req: 1 }, { k: "location", label: "Location / meeting link", v: v.location, req: 1 }, { k: "notes", label: "Instructions", area: 1, v: v.notes }], "Review"); if (r && wkend(r.date)) { toast("The exam is not held on Saturday or Sunday."); return; } if (r && await ask(A.schedule ? "Are you sure you want to change the exam schedule?" : "Are you sure you want to publish the exam schedule?", [], "Yes, publish", `<p class="note">${esc(A.name)} will be notified.</p><dl class="sum"><dt>Date</dt><dd>${esc(r.date)}</dd><dt>Time</dt><dd>${esc(r.time)}</dd><dt>Location</dt><dd>${esc(r.location)}</dd></dl>`)) act(id, { schedule: { ...r, published: true } }, A.schedule ? "Exam schedule changed" : "Exam schedule published", A.schedule ? "Your exam schedule was changed. Check Application Status." : "Your exam schedule is published. Check Application Status."); }
+  if ((k === "pass" || k === "fail") && await ask(`Are you sure you want to record ${k === "pass" ? "PASS" : "FAIL"} for ${A.name}?`, [], "Yes, record", `<p class="note warn">The result is published right away and the student is notified. If the student passed and qualifies for the scholarship they chose, they become a scholar automatically.</p>`)) recordResult(A, k === "pass" ? "passed" : "failed");
   if (k === "pubres" && await ask("Are you sure you want to publish the result for " + A.name + "?", [], "Yes, publish", `<p class="note warn">The student is notified and can see it right away.</p>`)) act(id, { "result.published": true }, "Exam result published", A.result.status === "passed" ? "Your exam result is out: you passed. Document submission is now open." : "Your exam result is out. Check Application Status.");
   if (k === "dok" && await ask("Are you sure you want to approve this document?", [], "Yes, approve")) docAct(id, "approved", "", "Document approved: {n}.");
   if (k === "dfix") { const r = await ask("Request correction", [{ k: "r", label: "Reason (required)", area: 1, req: 1 }], "Continue"); if (r && await ask("Are you sure you want to request a correction?", [], "Yes, send", `<p class="note warn">The student will see: ${esc(r.r.trim())}</p>`)) docAct(id, "correction", r.r.trim(), "Correction requested for {n}."); }
@@ -459,6 +492,7 @@ document.addEventListener("click", async e => {
   if (k === "sok") {
     const x = S.sapps.find(y => y.id === id), s = S.schos.find(y => y.id === x.schoId);
     const full = s?.slots && S.sapps.filter(y => y.schoId === x.schoId && y.status === "approved").length >= s.slots;
+    if (full) { toast("All " + s.slots + " slots are filled. No more approvals."); return; }
     const miss = s ? meets(s, x.form) : [];
     const warn = `<p class="note good">Coverage: ${esc(coverText(x.form.coverage ?? (s ? coverage(s, x.form.gwa) : 0)))}</p>` + (full ? `<p class="note">All ${s.slots} slots are already filled.</p>` : "") + (miss.length ? `<p class="note">Does not meet: ${esc(miss.join("; "))}.</p>` : "");
     if (await ask("Are you sure you want to approve " + x.name + " for " + x.schoName + "?", [], "Yes, approve", warn)) sAct(x, "approved", "");

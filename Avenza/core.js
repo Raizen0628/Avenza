@@ -64,4 +64,8 @@ export const reqText = s => [
   s.maxIncome ? `Household income ₱${(+s.maxIncome).toLocaleString()} or less` : ""
 ].filter(Boolean).join(" · ");
 
-export const isOpen = s => s.status === "open" && (!s.deadline || new Date(s.deadline + "T23:59:59") >= new Date());
+/* Slots left: "filled" is kept up to date by the admin whenever a scholarship application is approved. */
+export const slotsLeft = s => s.slots ? Math.max(0, +s.slots - (+s.filled || 0)) : Infinity;
+export const isOpen = s => s.status === "open" && (!s.deadline || new Date(s.deadline + "T23:59:59") >= new Date()) && slotsLeft(s) > 0;
+/* Philippine peso, always two decimals */
+export const peso = n => "₱" + (+n || 0).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });

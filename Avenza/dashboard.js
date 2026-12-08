@@ -3,7 +3,7 @@ import { checkFile, uploadPrivate, extOf, signedUrl } from "./files.js";
 import { mountChat } from "./chatbot.js";
 import { logAudit } from "./audit.js";
 import { icon } from "./icons.js";
-import { esc, tag, when, toast, ask, entry, cap, reqText, isOpen, meets, coverage, coverText, tierText, tiersOf, TIER_NAME } from "./core.js";
+import { esc, tag, when, toast, ask, entry, cap, reqText, isOpen, slotsLeft, peso, meets, coverage, coverText, tierText, tiersOf, TIER_NAME } from "./core.js";
 import { onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import { doc, getDoc, setDoc, updateDoc, addDoc, getDocs, collection, query, where, serverTimestamp, arrayUnion }
   from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
@@ -47,6 +47,9 @@ async function load() {
     try { S.photoUrl = await signedUrl(S.prof.photoPath); S.photoFor = S.prof.photoPath; } catch (e) { console.warn("Photo not loaded:", e.message); S.photoUrl = ""; }
   }
   S.chg = (await getDocs(query(collection(db, "changeRequests"), where("uid", "==", u.uid)))).docs.map(x => ({ id: x.id, ...x.data() })).sort((x, y) => (y.createdAt?.seconds || 0) - (x.createdAt?.seconds || 0));
+  try {
+    S.pay = (await getDocs(query(collection(db, "payouts"), where("uid", "==", u.uid)))).docs.map(x => ({ id: x.id, ...x.data() })).sort((x, y) => (y.sentAt?.seconds || 0) - (x.sentAt?.seconds || 0));
+  } catch (e) { console.warn("Payouts not loaded:", e.code || e.message); S.pay = []; }
   S.app = (await getDoc(doc(db, "applications", u.uid))).data() || null;
   S.schos = (await getDocs(collection(db, "scholarships"))).docs.map(d => ({ id: d.id, ...d.data() }));
   S.sapps = {};
@@ -72,11 +75,22 @@ const examTry = () => a()?.examAttempt || 1;
 const MAX_APP = 3;
 const appTry = () => a()?.appTry || 1;
 const a = () => S.app;
+/* Exam schedule is chosen by the student: any weekday (no Saturday or Sunday), at least 3 days from today. */
+const EXAM_TIMES = ["08:00", "09:00", "10:00", "13:00", "14:00", "15:00"];
+const timeLabel = t => { if (!t) return ""; const [h, m] = String(t).split(":"); return `${+h % 12 || 12}:${m} ${+h < 12 ? "AM" : "PM"}`; };
+const minExamDate = () => { const d = new Date(); d.setDate(d.getDate() + 3); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
+const isWeekend = iso => { const d = new Date(iso + "T00:00:00").getDay(); return d === 0 || d === 6; };
+const schedFields = (v = {}) => `<label>Exam date (Monday to Friday only)<input name="examDate" type="date" min="${minExamDate()}" value="${esc(v.examDate || "")}" required></label><label>Exam time<select name="examTime" required><option value="">Choose a time</option>${EXAM_TIMES.map(t => `<option value="${t}" ${v.examTime === t ? "selected" : ""}>${timeLabel(t)}</option>`).join("")}</select></label>`;
+const schedBad = f => !f.examDate || !f.examTime ? "Choose your exam date and time." : isWeekend(f.examDate) ? "The exam is not held on Saturday or Sunday. Choose a weekday." : f.examDate < minExamDate() ? "Choose a date at least 3 days from today." : "";
+document.addEventListener("input", e => { if (e.target.name === "examDate") e.target.setCustomValidity(e.target.value && isWeekend(e.target.value) ? "Saturday and Sunday are not available." : ""); });
+/* Submitted exam application: read-only. */
+const lockedCard = (A, f) => `<section class="card"><div class="head"><h2>Your exam application</h2>${tag("Locked")}</div><p class="note">Submitted details cannot be edited. To correct a detail, send a change request from your Profile.</p><dl class="sum"><dt>Name</dt><dd>${esc(A.name)}</dd><dt>School</dt><dd>${esc(f.school)}</dd><dt>Strand</dt><dd>${esc(f.strand)}</dd><dt>First-choice course</dt><dd>${esc(f.course)}</dd><dt>GWA</dt><dd>${esc(f.gwa)}%</dd><dt>Annual income</dt><dd>₱${(+f.income || 0).toLocaleString()}</dd><dt>Scholarship</dt><dd>${esc(f.schoName || "None chosen")}</dd><dt>Chosen exam schedule</dt><dd>${f.examDate ? esc(f.examDate) + " · " + esc(timeLabel(f.examTime)) : "-"}</dd></dl></section>`;
 const resultOut = () => a()?.result?.published ? a().result.status : null;
 
 /* Scholarship rules: pass the exam first, and only ONE scholarship per student.
    Any scholarship application that is not rejected counts (pending or approved). */
 const passedExam = () => resultOut() === "passed";
+const payCard = () => !(S.pay || []).length ? "" : `<section class="card"><div class="head"><h2>Your payouts</h2></div>${S.pay.map(p => `<div class="row"><div><b>${peso(p.amount)} · ${esc(p.method)}</b><small>${esc(p.schoName)} · Ref ${esc(p.ref)} · ${esc(when(p.sentAt))}${p.note ? " · " + esc(p.note) : ""}</small></div><div>${tag(cap(p.status))} ${p.status === "sent" ? `<button class="sm" data-got="${esc(p.id)}">Confirm received</button>` : ""}</div></div>`).join("")}</section>`;
 const activeSapp = () => Object.values(S.sapps).find(m => m.status !== "rejected");
 const chosenId = () => a()?.exam?.form?.schoId || "";
 const chosen = () => S.schos.find(x => x.id === chosenId());
@@ -118,6 +132,16 @@ async function popups() {
     mark("passed");
     await ask("Congratulations, you passed!", [], "", `<p class="note good">Your exam result is out. You can now upload your documents and apply for your scholarship.</p>`);
   }
+  const sch = activeSapp();
+  if (sch && sch.status === "approved" && !seen["scholar_" + sch.schoId]) {
+    mark("scholar_" + sch.schoId);
+    await ask("You are now a scholar!", [], "", `<p class="note good">You passed the exam and qualified for <b>${esc(sch.schoName)}</b> (${esc(coverText(sch.form?.coverage || 0))}). Upload your documents in Apply for Exam.</p>`);
+  }
+  const pn = (S.pay || [])[0];
+  if (pn && pn.status === "sent" && !seen["pay_" + pn.id]) {
+    mark("pay_" + pn.id);
+    await ask("Your payout was sent", [], "", `<p class="note good">${esc(peso(pn.amount))} was sent via ${esc(pn.method)}. Reference: ${esc(pn.ref)}.</p><p>Please press <b>Confirm received</b> on your Home page once the money arrives.</p>`);
+  }
   const l = S.ann[0];
   if (l) { const id = "a" + (l.ts?.seconds || l.title); if (!seen[id]) { mark(id); await ask(l.title, [], "", `<p>${esc(l.body)}</p><small>${esc(when(l.ts))}</small>`); } }
 }
@@ -134,7 +158,7 @@ function steps() {
   return [
     ["Application submitted", !!A, A ? "Submitted" : "Fill in the form in Apply for Exam."],
     ["Admin review", x === "approved", x === "rejected" ? "Rejected: " + A.exam.reason : x === "approved" ? "Approved" : A ? "Pending review" : "Waiting for your application"],
-    ["Exam schedule", !!A?.schedule?.published, A?.schedule?.published ? `${A.schedule.date} ${A.schedule.time}` : "Not yet published"],
+    ["Exam schedule", !!A?.schedule?.published, A?.schedule?.published ? `${A.schedule.date} ${timeLabel(A.schedule.time)}` : A?.exam?.form?.examDate ? `Your chosen date: ${A.exam.form.examDate} ${timeLabel(A.exam.form.examTime)} (confirmed when approved)` : "Not yet published"],
     ["Exam result", !!res, res ? (res === "passed" ? "Passed" : "Did not pass") : "Awaiting result"],
     ["Documents submitted", res === "passed" && allDocs(["submitted", "approved"]), res === "passed" ? "Upload all required documents" : "Opens after you pass"],
     ["Documents verified", res === "passed" && allDocs(["approved"]), "Checked by the admin"]
@@ -153,7 +177,7 @@ const pages = {
       <div class="row"><div><b>Current stage</b><small>${esc(stage())}</small></div></div>
       <div class="row"><div><b>Application ID</b><small>${esc(A?.appId || "Not submitted yet")}</small></div></div>
       <p><button class="btn" data-p="apply">${A ? "View application status" : "Apply for exam"}</button></p></section>
-    <section class="card"><div class="head"><h2>Latest announcement</h2></div>${l ? `<b>${esc(l.title)}</b><p style="font-size:.85rem">${esc(l.body)}</p><small>${when(l.ts)}</small>` : `<p class="empty">No announcements yet.</p>`}</section></div>`;
+    <section class="card"><div class="head"><h2>Latest announcement</h2></div>${l ? `<b>${esc(l.title)}</b><p style="font-size:.85rem">${esc(l.body)}</p><small>${when(l.ts)}</small>` : `<p class="empty">No announcements yet.</p>`}</section></div>${payCard()}`;
   },
   scholarship() {
     return `<section class="card"><div class="head"><h2>SM Foundation College Scholarship Program</h2></div>${NOTE}</section>
@@ -175,7 +199,7 @@ const pages = {
         <small>${esc(s.provider)}</small><p style="font-size:.85rem;line-height:1.7">${esc(s.description)}</p>
         <div class="row"><div><b>Requirements</b><small>${esc(reqText(s))}</small></div></div>
         <div class="row"><div><b>Your coverage</b><small>${S.prof.gwaVerified ? esc(coverText(mine)) + " (based on your verified GWA of " + esc(S.prof.gwa) + "%)" : "Shown after your GWA is verified"}</small></div></div>
-        <div class="row"><div><b>Deadline</b><small>${s.deadline ? esc(s.deadline) : "No deadline"}${s.slots ? " · " + s.slots + " slots" : ""}</small></div></div>
+        <div class="row"><div><b>Deadline</b><small>${s.deadline ? esc(s.deadline) : "No deadline"}${s.slots ? " · " + slotsLeft(s) + " of " + s.slots + " slots left" : ""}</small></div></div>
         ${m ? (m.status === "rejected" && m.reason ? `<p class="note">Reason: ${esc(m.reason)}</p>` : m.status === "approved" ? `<p class="note">Congratulations! You were approved for this scholarship.</p>` : `<p class="note">Your application is pending review.</p>`) : open && canApply(s) ? `<p><button class="btn" data-sa="${esc(s.id)}">Apply</button></p>` : ""}</section>`;
       }).join("") : `<section class="card"><p class="empty">No scholarships are open right now.</p></section>`);
   },
@@ -184,18 +208,20 @@ const pages = {
   },
   apply() {
     const A = a(), s = steps(), cur = s.findIndex(x => !x[1]), X = A?.exam, f = X?.form || {}, lab = { pending: "Pending", approved: "Approved", rejected: "Rejected" };
-    let h = `<section class="card"><div class="head"><h2>Progress</h2>${A ? tag(lab[X.status]) : ""}</div><ol class="steps">${s.map((x, i) => `<li class="${x[1] ? "done" : i === cur ? "now" : ""}"><i>${x[1] ? "✓" : i + 1}</i><div><b>${x[0]}</b><small>${esc(x[2])}</small></div></li>`).join("")}</ol></section>`;
-    if (!A) return h + `<section class="card"><div class="head"><h2>Exam application</h2></div><form class="fm" id="ef">
+    const prog = `<section class="card"><div class="head"><h2>Progress</h2>${A ? tag(lab[X.status]) : ""}</div><ol class="steps">${s.map((x, i) => `<li class="${x[1] ? "done" : i === cur ? "now" : ""}"><i>${x[1] ? "✓" : i + 1}</i><div><b>${x[0]}</b><small>${esc(x[2])}</small></div></li>`).join("")}</ol></section>`;
+    if (!A) return `<section class="card"><div class="head"><h2>Exam application</h2></div><form class="fm" id="ef">
       <label>Full name<input name="name" required readonly value="${esc(S.prof.name)}"></label>
       <label>Mobile number<input name="phone" type="tel" required readonly value="${esc(S.prof.phone)}"></label>
       <label>Senior high school<input name="school" required readonly value="${esc(S.prof.school)}"></label>
       <label>Strand / track<input name="strand" required readonly value="${esc(S.prof.strand)}"></label>
-      <label>Grade 12 1st-semester GWA (%)<input name="gwa" type="number" step="0.01" min="0" max="100" required value="${esc(S.prof.gwa ?? "")}" ${S.prof.gwaVerified ? "readonly" : ""}></label>
-      <label>Annual household income (₱)<input name="income" type="number" min="0" required value="${esc(S.prof.income ?? "")}" ${S.prof.gwaVerified ? "readonly" : ""}></label>
+      <label>Grade 12 1st-semester GWA (%)<input name="gwa" type="number" step="0.01" min="0" max="100" required value="${esc(S.prof.gwa ?? "")}" readonly></label>
+      <label>Annual household income (₱)<input name="income" type="number" min="0" required value="${esc(S.prof.income ?? "")}" readonly></label>
       <label>First-choice course<input name="course" required readonly value="${esc(S.prof.course)}"></label>
       ${(() => { const open = S.schos.filter(isOpen); return open.length ? `<label>Scholarship you are applying for<select name="schoId" required><option value="">Choose a scholarship</option>${open.map(s => `<option value="${esc(s.id)}">${esc(s.name)}${S.prof.gwaVerified ? " · you would get " + esc(coverText(coverage(s, S.prof.gwa))) : ""}</option>`).join("")}</select></label>` : `<p class="note">No scholarships are open right now. You can still apply for the exam.</p>`; })()}
+      ${schedFields()}
       <label class="chk"><input type="checkbox" name="cit" required> I am a Filipino citizen and the information above is true.</label>
-      <button class="btn" type="submit">Submit application</button></form></section>`;
+      <button class="btn" type="submit">Submit application</button></form></section>` + prog;
+    let h = lockedCard(A, f) + prog;
     h += `<p class="note">Exam attempt ${examTry()} of ${MAX_EXAM} · Application ID ${esc(A.appId)}${f.schoName ? " · Scholarship: " + esc(f.schoName) : ""}</p>`;
     if (X.status === "rejected") {
       const n = appTry(), left = MAX_APP - n;
@@ -203,7 +229,7 @@ const pages = {
         + (left > 0 ? `<p class="note warn">Application attempt ${n} of ${MAX_APP}. You have ${left} attempt${left === 1 ? "" : "s"} left. If the reason is about your details, check your Profile first.</p><button class="btn" data-reapply="1">Fix and resubmit</button>`
                     : `<p class="note">You used all ${MAX_APP} application attempts. Please contact the scholarship office.</p>`) + `</section>`;
     }
-    if (X.status === "approved" && A.schedule?.published) { const c = A.schedule; h += `<section class="card"><div class="head"><h2>Your exam schedule</h2></div><div class="row"><div><b>${esc(c.date)} · ${esc(c.time)}</b><small>${esc(c.location)}</small></div></div><p style="font-size:.85rem">${esc(c.notes)}</p></section>`; }
+    if (X.status === "approved" && A.schedule?.published) { const c = A.schedule; h += `<section class="card"><div class="head"><h2>Your exam schedule</h2></div><div class="row"><div><b>${esc(c.date)} · ${esc(timeLabel(c.time))}</b><small>${esc(c.location)}</small></div></div><p style="font-size:.85rem">${esc(c.notes)}</p></section>`; }
     if (resultOut() === "passed") {
       h += `<section class="card"><div class="head"><h2>Documents</h2></div><p class="note">Accepted: PDF, JPG or PNG, up to 5 MB each.</p>${docsList().map((n, i) => {
         const d = S.docs["d" + i], st = d?.status, redo = !d || st === "rejected" || st === "correction";
@@ -314,13 +340,14 @@ document.addEventListener("submit", async e => {
     if (e.target.id === "ef") {
       const P = S.prof, sch = S.schos.find(x => x.id === f.schoId);
       if (S.schos.some(isOpen) && !sch) throw { message: "Choose the scholarship you are applying for." };
-      if (!await ask("Are you sure you want to submit your exam application?", [], "Yes, submit", `<dl class="sum"><dt>Name</dt><dd>${esc(P.name)}</dd><dt>Scholarship</dt><dd>${esc(sch?.name || "None chosen")}</dd></dl><p class="note">You can only apply for the exam once, then wait for the admin.</p>`)) { btn.disabled = false; return; }
+      const badSched = schedBad(f); if (badSched) throw { message: badSched };
+      if (!await ask("Are you sure you want to submit your exam application?", [], "Yes, submit", `<dl class="sum"><dt>Name</dt><dd>${esc(P.name)}</dd><dt>Scholarship</dt><dd>${esc(sch?.name || "None chosen")}</dd><dt>Exam schedule</dt><dd>${esc(f.examDate)} · ${esc(timeLabel(f.examTime))}</dd></dl><p class="note">Your details cannot be edited after you submit. Then wait for the admin.</p>`)) { btn.disabled = false; return; }
       const gwa = S.prof.gwaVerified ? +S.prof.gwa : +f.gwa, income = S.prof.gwaVerified ? +S.prof.income : +f.income;
       if (!(gwa >= 0 && gwa <= 100) || !(income >= 0)) throw { message: "Check your GWA and income values." };
       const appId = "AVZ-" + new Date().getFullYear() + "-" + S.u.uid.slice(0, 6).toUpperCase();
       await setDoc(doc(db, "applications", S.u.uid), {
         uid: S.u.uid, appId, name: P.name, email: S.prof.email, createdAt: serverTimestamp(),
-        exam: { status: "pending", reason: "", form: { school: P.school, strand: P.strand, gwa, income, course: P.course, schoId: sch?.id || "", schoName: sch?.name || "" } },
+        exam: { status: "pending", reason: "", form: { school: P.school, strand: P.strand, gwa, income, course: P.course, examDate: f.examDate, examTime: f.examTime, schoId: sch?.id || "", schoName: sch?.name || "" } },
         schedule: null, result: { status: "awaiting", published: false }, final: { decision: "pending", published: false },
         history: [entry("student", "Submitted examination application")]
       });
@@ -397,13 +424,14 @@ document.addEventListener("click", async e => {
   if (!e.target.closest("[data-retake]")) return;
   const A = a(), n = examTry();
   if (!A || resultOut() !== "failed" || n >= MAX_EXAM) return;
-  const sure = await ask("Retake the exam?", [], "Yes, apply again", `<p class="note warn">This is attempt ${n + 1} of ${MAX_EXAM}${n + 1 >= MAX_EXAM ? ", your last one" : ""}. An admin has to approve it again and give you a new schedule.</p>`);
+  const sure = await ask("Retake the exam?", [], "Yes, apply again", `<p class="note warn">This is attempt ${n + 1} of ${MAX_EXAM}${n + 1 >= MAX_EXAM ? ", your last one" : ""}. Choose your new exam date. An admin has to approve it again.</p>${schedFields()}`);
   if (!sure) return;
+  const badS = schedBad(sure); if (badS) { toast(badS); return; }
   try {
     await updateDoc(doc(db, "applications", S.u.uid), {
       examAttempt: n + 1,
       pastAttempts: arrayUnion({ n, result: "failed", date: A.schedule?.date || "", at: Date.now() }),
-      exam: { status: "pending", reason: "", form: A.exam.form },
+      exam: { status: "pending", reason: "", form: { ...A.exam.form, examDate: sure.examDate, examTime: sure.examTime } },
       schedule: null,
       result: { status: "awaiting", published: false },
       history: arrayUnion(entry("student", `Applied to retake the exam (attempt ${n + 1} of ${MAX_EXAM})`))
@@ -425,18 +453,33 @@ document.addEventListener("click", async e => {
   const r = await ask("Are you sure you want to resubmit your exam application?", [], "Yes, resubmit",
     `<p class="note">This is attempt ${n + 1} of ${MAX_APP}. The admin will review it again using your current profile details.</p>`
     + (open.length ? `<label>Scholarship you are applying for<select name="schoId" required><option value="">Choose a scholarship</option>${open.map(s => `<option value="${esc(s.id)}" ${s.id === A.exam.form?.schoId ? "selected" : ""}>${esc(s.name)} · you would get ${esc(coverText(coverage(s, P.gwa)))}</option>`).join("")}</select></label>` : "")
-    + `<label class="chk"><input type="checkbox" required> I am a Filipino citizen and the information in my profile is true.</label>`);
+    + schedFields(A.exam.form || {}) + `<label class="chk"><input type="checkbox" required> I am a Filipino citizen and the information in my profile is true.</label>`);
   if (!r) return;
   const sch = S.schos.find(x => x.id === r.schoId);
   if (open.length && !sch) { toast("Choose a scholarship."); return; }
+  const badR = schedBad(r); if (badR) { toast(badR); return; }
   try {
     await updateDoc(doc(db, "applications", S.u.uid), {
       appTry: n + 1, name: P.name,
-      exam: { status: "pending", reason: "", form: { school: P.school, strand: P.strand, gwa: +P.gwa, income: +P.income, course: P.course, schoId: sch?.id || "", schoName: sch?.name || "" } },
+      exam: { status: "pending", reason: "", form: { school: P.school, strand: P.strand, gwa: +P.gwa, income: +P.income, course: P.course, examDate: r.examDate, examTime: r.examTime, schoId: sch?.id || "", schoName: sch?.name || "" } },
       history: arrayUnion(entry("student", `Resubmitted exam application (attempt ${n + 1} of ${MAX_APP})`))
     });
     aud({ action: "exam_app.resubmitted", targetType: "application", targetId: S.u.uid, summary: `Resubmitted exam application (attempt ${n + 1} of ${MAX_APP})`, before: { attempt: n }, after: { attempt: n + 1, scholarship: sch?.name || "" } });
     await notify(`Your exam application was sent again (attempt ${n + 1} of ${MAX_APP}) and is pending review.`);
     await reload(); toast("Application resubmitted.");
+  } catch (err) { console.error(err); toast("Failed: " + (err.code || err.message)); }
+});
+
+
+/* ---------- Payouts: the student confirms the money arrived ---------- */
+document.addEventListener("click", async e => {
+  const b = e.target.closest("[data-got]"); if (!b) return;
+  const p = (S.pay || []).find(x => x.id === b.dataset.got);
+  if (!p || p.status !== "sent") return;
+  if (!await ask("Are you sure you received this payout?", [], "Yes, I received it", `<dl class="sum"><dt>Amount</dt><dd>${esc(peso(p.amount))}</dd><dt>Method</dt><dd>${esc(p.method)}</dd><dt>Reference</dt><dd>${esc(p.ref)}</dd></dl><p class="note warn">Only confirm after the money is in your account or in your hands.</p>`)) return;
+  try {
+    await updateDoc(doc(db, "payouts", p.id), { status: "received", receivedAt: serverTimestamp() });
+    aud({ action: "payout.received", targetType: "payout", targetId: p.id, summary: `Confirmed payout of ${peso(p.amount)} received`, before: { status: "sent" }, after: { status: "received" } });
+    await reload(); toast("Thank you. Payout marked as received.");
   } catch (err) { console.error(err); toast("Failed: " + (err.code || err.message)); }
 });

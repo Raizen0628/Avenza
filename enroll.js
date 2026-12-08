@@ -27,7 +27,7 @@ const STEPS = [
   ] },
   { title: "Academic", hint: "Use your Senior High School details.", fields: [
     { k: "school", label: "Senior high school", check: v => v.trim().length >= 3 || "Enter your school name." },
-    { k: "strand", label: "Strand / track", check: v => v.trim().length >= 2 || "Enter your strand or track." },
+    { k: "strand", label: "Strand / track", strand: 1, check: v => v.trim().length >= 2 || "Enter your strand or track." },
     { k: "lrn", label: "LRN (optional)", ph: "12 digits", check: v => !v || /^\d{12}$/.test(v) || "An LRN has exactly 12 digits." },
     { k: "course", label: "First-choice course", check: v => v.trim().length >= 3 || "Enter the course you plan to take." },
     { k: "gwa", label: "Grade 12 first-semester GWA (%)", type: "number", step: "0.01", check: v => num(v, 60, 100) || "Enter a GWA between 60 and 100." }
@@ -43,7 +43,8 @@ const STEPS = [
 const DOCS = [
   { key: "idFront", label: "Valid ID (front)" },
   { key: "idBack", label: "Valid ID (back)" },
-  { key: "proof", label: "Grade report (photo or PDF showing your GWA)" }
+  { key: "proof", label: "Grade report (photo or PDF showing your GWA)" },
+  { key: "incomeProof", label: "Proof of annual household income (ITR, BIR or barangay certificate)" }
 ];
 
 /* ---------- State ---------- */
@@ -104,13 +105,24 @@ function form() {
       <button class="btn" type="submit" id="next" ${last ? "disabled" : ""}>${last ? "Submit for review" : "Continue"}</button></div></form>`;
   $("enf").addEventListener("submit", onSubmit);
   $("back")?.addEventListener("click", () => { S.step--; form(); scrollTo(0, 0); });
-  if (st.fields) $("enf").addEventListener("input", e => { if (e.target.name) { S.data[e.target.name] = e.target.value; clearErr(e.target.name); } });
+  if (st.fields) $("enf").addEventListener("input", e => {
+    const n = e.target.name; if (!n) return;
+    if (n === "strandPick") { S.data.strandPick = e.target.value; S.data.strand = e.target.value === "Other" ? "" : e.target.value; clearErr("strand"); form(); $("f-strand")?.focus(); return; }
+    S.data[n] = e.target.value; clearErr(n);
+  });
   if (st.title === "Documents") $("enf").addEventListener("change", onFile);
   if (last) $("ack").addEventListener("change", e => { $("next").disabled = !e.target.checked; });
   $("enf").querySelector("input")?.focus({ preventScroll: true });
 }
 
-const field = f => `<div class="fld ${f.wide ? "wide" : ""}"><label for="f-${f.k}">${f.label}</label>
+const STRANDS = ["STEM", "ABM", "HUMSS", "GAS", "TVL - ICT", "TVL - Home Economics", "TVL - Industrial Arts", "TVL - Agri-Fishery", "Arts and Design", "Sports"];
+const strandPick = () => { const v = S.data.strand || ""; return S.data.strandPick || (STRANDS.includes(v) ? v : v ? "Other" : ""); };
+const strandField = () => { const pick = strandPick(), other = pick === "Other";
+  return `<div class="fld wide"><label for="f-strandPick">Strand / track</label>
+  <select id="f-strandPick" name="strandPick" aria-describedby="e-strand"><option value="">Choose your strand</option>${STRANDS.map(s => `<option ${pick === s ? "selected" : ""}>${esc(s)}</option>`).join("")}<option ${other ? "selected" : ""}>Other</option></select>
+  ${other ? `<input id="f-strand" name="strand" type="text" placeholder="Type your strand or track" value="${esc(STRANDS.includes(S.data.strand) ? "" : S.data.strand)}" style="margin-top:8px">` : ""}
+  <small class="fe" id="e-strand"></small></div>`; };
+const field = f => f.strand ? strandField() : `<div class="fld ${f.wide ? "wide" : ""}"><label for="f-${f.k}">${f.label}</label>
   <input id="f-${f.k}" name="${f.k}" type="${f.type || "text"}" ${f.step ? `step="${f.step}"` : ""} ${f.ph ? `placeholder="${f.ph}"` : ""} ${f.ac ? `autocomplete="${f.ac}"` : ""} value="${esc(S.data[f.k])}" aria-describedby="e-${f.k}">
   <small class="fe" id="e-${f.k}"></small></div>`;
 
@@ -167,6 +179,7 @@ async function onSubmit(e) {
       else files.push({ ...S.prev[d.key], key: d.key, label: d.label });
     }
     const payload = Object.fromEntries(Object.entries(S.data).map(([k, v]) => [k, typeof v === "string" ? v.trim() : v]));
+    delete payload.strandPick;
     payload.phone = payload.phone.replace(/\s|-/g, ""); payload.guardianPhone = payload.guardianPhone.replace(/\s|-/g, "");
     payload.gwa = +payload.gwa; payload.income = +payload.income;
     const batch = writeBatch(db);

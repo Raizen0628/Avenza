@@ -4,7 +4,7 @@ import { stageAudit, logAudit } from "./audit.js";
 import { signedUrl } from "./files.js";
 import { icon } from "./icons.js";
 import { onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
-import { doc, getDoc, setDoc, updateDoc, addDoc, getDocs, collection, arrayUnion, serverTimestamp, query, orderBy, limit, writeBatch }
+import { doc, getDoc, setDoc, updateDoc, addDoc, getDocs, collection, arrayUnion, serverTimestamp, query, orderBy, limit, writeBatch, Timestamp, increment }
   from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 
 const MAIL_FN = "https://oqpgvxaswfpcjonglrdy.supabase.co/functions/v1/notify-email";
@@ -22,7 +22,7 @@ async function mailIt(to, text) {
 
 const $ = id => document.getElementById(id);
 const S = {};
-const TITLES = { enroll: "Enrollment Review", changes: "Profile Changes", apps: "Examination Applications", sched: "Exam Scheduling", res: "Exam Results", docs: "Document Verification", schos: "Scholarships", sapps: "Scholarship Applications", payouts: "Payouts", sch: "Program Information", ann: "Announcements", people: "Applicant Management", audit: "Audit Log" };
+const TITLES = { enroll: "Enrollment Review", changes: "Profile Changes", apps: "Examination Applications", sched: "Exam Schedules", res: "Exam Results", docs: "Document Verification", schos: "Scholarships", sapps: "Scholarship Applications", payouts: "Payouts", sch: "Program Information", ann: "Announcements", people: "Applicant Management", audit: "Audit Log" };
 let page = "enroll";
 const ICON = Object.fromEntries(Object.keys(TITLES).map(k => [k, icon(k)]));
 const pend = k => k === "changes" && S.chg ? S.chg.filter(c => c.status === "pending").length : k === "enroll" && S.enr ? S.enr.filter(e => e.status === "pending").length : k === "apps" && S.apps ? S.apps.filter(a => a.exam.status === "pending").length : k === "sapps" && S.sapps ? S.sapps.filter(a => a.status === "pending").length : 0;
@@ -42,8 +42,10 @@ async function load() {
     S.enr = await rows("enrollments"); S.enr.sort((x, y) => (y.submittedAt?.seconds || 0) - (x.submittedAt?.seconds || 0));
     S.sapps.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
     S.ann.sort((a, b) => (b.ts?.seconds || 0) - (a.ts?.seconds || 0));
+    try { S.slots = Object.fromEntries((await rows("examSlots")).map(x => [x.id, x])); } catch (e) { S.slots = {}; }
     const st = await getDoc(doc(db, "settings", "scholarship")); S.set = st.exists() ? st.data() : {};
     render();
+    sweepOverdue().catch(console.warn);
   } catch (e) { console.error(e); $("view").innerHTML = `<div class="card"><p class="note">Could not load data (${esc(e.code || e.message)}). Make sure the rules are published and your user has role "admin".</p></div>`; }
 }
 
@@ -83,6 +85,16 @@ function docDetail(id) {
       ])) : `<p class="note">No exam documents yet. Students upload them after they pass the exam.</p>`);
 }
 
+/* Exam schedule of an application: the confirmed one, or the date the student asked for while still pending. */
+const schedOf = a => { const s = a.schedule, f = a.exam.form || {}; return { date: s?.date || f.examDate || "", time: s?.time || f.examTime || "", loc: s?.location || f.examLocation || "", confirmed: !!s?.published }; };
+const schedCell = a => { const s = schedOf(a); return s.date ? `${esc(s.date)} · ${esc(s.time)}<br><small>${esc(s.loc || "No location")}</small>` : "-"; };
+
+const seatsOf = s => { const c = (S.slots || {})[slotKey(s.date, s.time, s.loc)]?.count; return c == null ? "-" : `${c} / ${SLOT_CAP}`; };
+const reschedCard = () => {
+  const q = S.apps.filter(a => a.reschedule?.status === "pending");
+  return q.length ? card("Reschedule requests", table(["Applicant", "Current", "Requested", "Reason", "Actions"], q.map(a => { const c = schedOf(a), r = a.reschedule;
+    return [nm(a), `${esc(c.date)} · ${esc(c.time)}<br><small>${esc(c.loc)}</small>`, `<b>${esc(r.examDate)} · ${esc(r.examTime)}</b><br><small>${esc(r.examLocation)} · ${esc(seatsOf({ date: r.examDate, time: r.examTime, loc: r.examLocation }))} seats used</small>`, esc(r.reason), btn("rsok", a.id, "Approve") + btn("rsno", a.id, "Decline", "bad")]; }))) : "";
+};
 const pages = {
   enroll() {
     const c = t => S.enr.filter(e => e.status === t).length, n = (l, v, col) => `<div class="stat" style="--c:${col}"><small>${l}</small><b>${v}</b></div>`;
@@ -109,8 +121,8 @@ const pages = {
   },
   schos() {
     const used = s => S.sapps.filter(a => a.schoId === s.id && a.status === "approved").length;
-    return `<p><button class="btn" data-a="newsch">+ New scholarship</button></p>` + card("Scholarships", table(["Scholarship", "Requirements", "Deadline · Slots", "Status", "Actions"],
-      S.schos.map(s => [`<b>${esc(s.name)}</b><br><small>${esc(s.provider)}</small>`, esc(reqText(s)), `${esc(s.deadline || "No deadline")}${s.slots ? ` · ${used(s)} / ${s.slots} filled` : ""}`, tag(s.status === "open" ? "Open" : "Closed"), btn("editsch", s.id, "Edit", "alt") + btn("togsch", s.id, s.status === "open" ? "Close" : "Open")])));
+    return `<p><button class="btn" data-a="newsch">+ New scholarship</button> <button class="btn alt" data-a="recount">Recount slots</button></p>` + card("Scholarships", table(["Scholarship", "Requirements", "Deadline · Slots", "Status", "Actions"],
+      S.schos.map(s => [`<b>${esc(s.name)}</b><br><small>${esc(s.provider)}</small>`, esc(reqText(s)), `${esc(s.deadline || "No deadline")}${s.slots ? ` · ${used(s)} / ${s.slots} filled (${Math.max(0, s.slots - used(s))} left)` : ""}`, tag(s.status === "open" ? "Open" : "Closed"), btn("editsch", s.id, "Edit", "alt") + btn("togsch", s.id, s.status === "open" ? "Close" : "Open")])));
   },
   sapps() {
     return card("Scholarship applications", table(["Applicant", "Scholarship", "GWA · Income · Course", "Auto-check", "Status", "Actions"],
@@ -120,7 +132,7 @@ const pages = {
           miss.length ? tag("Not qualified") + `<br><small>${esc(miss.join("; "))}</small>` : tag("Qualified"),
           tag(cap(a.status)) + (a.reason ? `<br><small>${esc(a.reason)}</small>` : ""),
           a.status === "pending" ? btn("sok", a.id, "Approve") + btn("sno", a.id, "Reject", "bad")
-            : a.status === "approved" ? btn("payout", a.id, "Send payout") + (paidOf(a.id) ? `<br><small>${esc(peso(paidOf(a.id)))} sent</small>` : "") : ""];
+            : a.status === "approved" ? btn("payout", a.id, "Send payout") + btn("srevoke", a.id, "Revoke", "bad") + (paidOf(a.id) ? `<br><small>${esc(peso(paidOf(a.id)))} sent</small>` : "") : ""];
       }), ["Pending", "Approved", "Rejected"]));
   },
   payouts() {
@@ -148,19 +160,24 @@ const pages = {
       S.apps.map(a => { const f = a.exam.form; return [nm(a), `${esc(f.school)}<br><small>${esc(f.course)}${f.schoName ? " · " + esc(f.schoName) : ""}</small>`, `${f.gwa}% · ₱${(+f.income).toLocaleString()}`, tag(exStat(a)) + (a.exam.reason ? `<br><small>${esc(a.exam.reason)}</small>` : ""), a.exam.status === "pending" ? btn("approve", a.id, "Approve") + btn("reject", a.id, "Reject", "bad") : ""]; }), ["Pending", "Approved", "Rejected"]));
   },
   sched() {
-    const ok = S.apps.filter(a => a.exam.status === "approved");
-    return card("Approved applicants", table(["Applicant", "Schedule", "Action"], ok.map(a => [nm(a), a.schedule ? `${esc(a.schedule.date)} ${esc(a.schedule.time)}<br><small>${esc(a.schedule.location)}</small>` : tag("Awaiting"), btn("sched", a.id, a.schedule ? "Change" : "Set schedule")])));
+    const rows = S.apps.filter(a => a.exam.status !== "rejected" && schedOf(a).date)
+      .sort((x, y) => (schedOf(x).date + schedOf(x).time).localeCompare(schedOf(y).date + schedOf(y).time));
+    const today = new Date().toISOString().slice(0, 10), n = (l, v, col) => `<div class="stat" style="--c:${col}"><small>${l}</small><b>${v}</b></div>`;
+    return `<section class="stats">${n("Scheduled", rows.filter(a => schedOf(a).confirmed).length, "var(--ok)")}${n("Awaiting approval", rows.filter(a => !schedOf(a).confirmed).length, "var(--wait)")}${n("Upcoming", rows.filter(a => schedOf(a).confirmed && schedOf(a).date >= today).length, "var(--brand2)")}</section>`
+      + reschedCard() + card("Student exam schedules", `<p>${btn("schedcsv", "", "Export CSV", "alt")}</p><p class="note">Students choose their own date, time and SM branch (no Saturday or Sunday). The schedule is confirmed when you approve the application. Sorted by date.</p>`
+        + table(["Date", "Time", "Location", "Seats", "Applicant", "Status", "Action"], rows.map(a => { const s = schedOf(a);
+          return [esc(s.date), esc(s.time), esc(s.loc || "-"), seatsOf(s), nm(a), s.confirmed ? tag(s.date < today ? "Done" : "Scheduled") : tag("Pending"), s.confirmed ? btn("sched", a.id, "Change", "alt") : ""]; }), ["Scheduled", "Done", "Pending"]));
   },
   res() {
     const ok = S.apps.filter(a => a.exam.status === "approved" && a.schedule);
-    return card("Examination results", table(["Applicant", "Result", "Published", "Actions"], ok.map(a => [nm(a), tag(resStat(a)), a.result.published ? tag("Published") : tag("Draft"),
+    return card("Examination results", `<p>${btn("rescsv", "", "Export CSV", "alt")}</p>` + table(["Applicant", "Exam schedule", "Result", "Published", "Actions"], ok.map(a => [nm(a), schedCell(a), tag(resStat(a)), a.result.published ? tag("Published") : tag("Draft"),
       a.result.published ? "" : btn("pass", a.id, "Pass") + btn("fail", a.id, "Fail", "bad") + (a.result.status !== "awaiting" ? btn("pubres", a.id, "Publish") : "")]), ["Awaiting", "Passed", "Failed"]));
   },
   docs() {
     if (docUser) return docDetail(docUser);
     const pending = id => dstat(id).filter(d => d.status === "submitted").length + (enrOf(id)?.status === "pending" ? 1 : 0);
     const ids = [...new Set([...S.docs.map(d => d.uid), ...S.enr.map(e => e.id)])].sort((x, y) => pending(y) - pending(x));
-    return card("Applicants with submitted documents", table(["Applicant", "Documents", "Status", "Action"], ids.map(id => {
+    return card("Applicants with submitted documents", table(["Applicant", "Documents", "Status", "Deadline", "Action"], ids.map(id => {
       const e = enrOf(id), a = S.apps.find(x => x.id === id) || { name: e?.form?.name || id, appId: "" }, ds = dstat(id);
       const n = st => ds.filter(d => d.status === st).length, p = pending(id);
       const tg = p ? tag("Submitted") + `<br><small>${p} to review</small>`
@@ -169,7 +186,8 @@ const pages = {
         : e?.status === "declined" ? tag("Declined")
         : tag("Approved");
       const cell = (e ? `Enrollment: ${esc(cap(e.status))}<br>` : "") + (ds.length ? `Exam documents: ${n("approved")} / ${ds.length}` : `<small>No exam documents yet</small>`);
-      return [nm(a), cell, tg, btn("dview", id, "View documents")];
+      const ap = S.apps.find(x => x.id === id), late = ap?.docsDueAt?.toDate && ap.docsDueAt.toDate() < new Date() && n("approved") < need();
+      return [nm(a), cell, tg, ap?.docsDue ? esc(ap.docsDue) + (ap.docsForfeited ? "<br>" + tag("Forfeited") : late ? "<br>" + tag("Overdue") : "") : "-", btn("dview", id, "View documents") + (ap?.result?.status === "passed" ? btn("ddl", id, "Set deadline", "alt") : "")];
     }), ["Submitted", "Correction", "Rejected", "Declined", "Approved"]));
   },
   ann() {
@@ -185,6 +203,28 @@ const paidOf = id => (S.pay || []).filter(p => p.appId === id).reduce((n, p) => 
 const ENROLL_MAX = 3; /* keep in sync with enroll.js and firestore.rules */
 const aud = (action, targetType, targetId, summary, o = {}) =>
   logAudit({ action, targetType, targetId, summary, role: "admin", ...o }).catch(e => console.warn("Audit not written:", e));
+const SLOT_CAP = 30; /* keep in sync with dashboard.js and firestore.rules */
+const slotKey = (d, t, l) => `${d}_${String(t).replace(":", "")}_${String(l).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}`;
+/* Add or remove one seat in a batch. Removing only happens when the seat really exists. */
+const stageSeat = (batch, s, delta) => {
+  if (!s?.date) return;
+  const key = slotKey(s.date, s.time, s.loc);
+  if (delta < 0 && !((S.slots || {})[key]?.count > 0)) return;
+  batch.set(doc(db, "examSlots", key), { date: s.date, time: s.time, location: s.loc || "", count: increment(delta) }, { merge: true });
+};
+async function moveSeat(A, to) {
+  const batch = writeBatch(db);
+  if (A.seat) stageSeat(batch, schedOf(A), -1);
+  stageSeat(batch, to, 1);
+  await batch.commit();
+}
+async function releaseSeatOf(A) {
+  if (!A.seat) return;
+  try { const batch = writeBatch(db); stageSeat(batch, schedOf(A), -1); await batch.commit(); } catch (e) { console.warn("Seat not released:", e.code || e.message); }
+}
+const dueAt = d => Timestamp.fromDate(new Date(d + "T23:59:59"));
+const todayIso = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+const wkend = iso => [0, 6].includes(new Date(iso + "T00:00:00").getDay());
 const flat = o => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.replace(/\./g, "_"), v]));
 const FLD = [["name", "Name"], ["provider", "Provider"], ["description", "Description"], ["maxIncome", "Max income"], ["slots", "Slots"], ["deadline", "Deadline"]];
 const diff = (o, n) => [...FLD.map(([k, l]) => [l, o[k], n[k]]), ...[25, 50, 75, 100].map(p => [`GWA for ${p}%`, tiersOf(o)["t" + p], n.tiers["t" + p]])]
@@ -210,10 +250,15 @@ async function sendPayout(appId) {
   const x = S.sapps.find(v => v.id === appId);
   if (!x || x.status !== "approved") { toast("Only approved applications can receive a payout."); return; }
   const prior = (S.pay || []).filter(p => p.appId === appId);
-  const r = await ask("Send payout to " + x.name, [], "Review", `<p class="note">Use this after you have already sent the money (GCash, bank, cash or check). Avenza does not transfer money itself. It records the payout and tells the student.</p>
+  let u = {}; try { u = (await getDoc(doc(db, "users", x.uid))).data() || {}; } catch (e) { console.warn(e); }
+  const bankHtml = u.bankName && u.accountNumber
+    ? `<dl class="sum"><dt>Send to bank</dt><dd>${esc(u.bankName)}</dd><dt>Account name</dt><dd>${esc(u.accountName)}</dd><dt>Account number</dt><dd>${esc(u.accountNumber)}</dd></dl>`
+    : `<p class="note warn">${esc(x.name)} has not added bank details yet. Ask the student to add them in Profile first.</p>`;
+  const r = await ask("Send payout to " + x.name, [], "Review", `<p class="note">Use this after you have already sent the money by bank transfer. Avenza does not transfer money itself. It records the payout and tells the student.</p>
+    ${bankHtml}
     ${prior.length ? `<p class="note warn">${esc(peso(paidOf(appId)))} was already sent for this application (${prior.length} payout${prior.length === 1 ? "" : "s"}).</p>` : ""}
     <label>Amount (₱)<input name="amount" type="number" min="1" max="1000000" step="0.01" required></label>
-    <label>How it was sent<select name="method" required><option>GCash</option><option>Bank transfer</option><option>Cash pickup</option><option>Check</option></select></label>
+    <label>How it was sent<input name="method" value="Bank transfer" readonly></label>
     <label>Reference number<input name="ref" maxlength="60" required></label>
     <label>Note (optional)<textarea name="note" rows="2" maxlength="200"></textarea></label>`);
   if (!r) return;
@@ -263,7 +308,7 @@ function reviewEnroll(id) {
       d.close(); grantAttempt(e); return;
     }
     if (b.dataset.x === "approved") {
-      if (!await ask("Are you sure you want to approve " + f.name + "?", [], "Yes, approve", `<p class="note">This verifies their details and unlocks the student portal.</p><dl class="sum"><dt>GWA typed by student</dt><dd>${esc(f.gwa)}%</dd></dl><label class="chk"><input type="checkbox" required> I compared this GWA with the uploaded grade report and they match.</label>`)) return;
+      if (!await ask("Are you sure you want to approve " + f.name + "?", [], "Yes, approve", `<p class="note">This verifies their details and unlocks the student portal.</p><dl class="sum"><dt>GWA typed by student</dt><dd>${esc(f.gwa)}%</dd><dt>Annual income typed by student</dt><dd>₱${(+f.income || 0).toLocaleString()}</dd></dl><label class="chk"><input type="checkbox" required> I compared this GWA with the uploaded grade report and they match.</label>${(e.files || []).some(x => x.key === "incomeProof") ? `<label class="chk"><input type="checkbox" required> I compared this annual income with the uploaded income proof and they match.</label>` : `<p class="note warn">No income proof was uploaded with this enrollment (older submission).</p><label class="chk"><input type="checkbox" required> I accept this enrollment without income proof.</label>`}`)) return;
       d.close(); decideEnroll(e, "approved", "");
     } else {
       const r = await ask("Decline enrollment", [{ k: "r", label: "Reason (required, the student will see it)", area: 1, req: 1 }], "Continue");
@@ -347,6 +392,77 @@ function render() {
   $("view").innerHTML = pages[page]();
 }
 
+/* Pass or fail is published immediately. The scholarship itself comes later, when the documents are verified (see autoScholar). */
+async function recordResult(A, res, due) {
+  const f = A.exam.form || {}, now = serverTimestamp(), batch = writeBatch(db), passed = res === "passed";
+  const msg = passed
+    ? "Your exam result is out: you passed. Upload your documents on or before " + due + "." + (f.schoName ? ` Once the admin verifies them, you automatically become a scholar of ${f.schoName} if you qualify.` : "")
+    : "Your exam result is out: you did not pass. Check Application Status.";
+  batch.update(doc(db, "applications", A.id), { "result.status": res, "result.published": true, ...(passed ? { docsDue: due, docsDueAt: dueAt(due) } : {}), history: arrayUnion(entry(S.u.email, "Exam result published: " + res)) });
+  batch.set(doc(collection(db, "notifications")), { uid: A.id, text: msg, ts: now });
+  stageAudit(batch, { action: "exam_result.published", targetType: "application", targetId: A.id, summary: `${A.name}: ${res}`, after: { result: res }, role: "admin" });
+  try { await batch.commit(); mailIt(A.email, msg); await load(); toast("Result published: " + res + "."); }
+  catch (er) { console.error(er); toast("Failed: " + (er.code || er.message) + ". Nothing was changed."); }
+}
+
+/* When every required document is approved, a student who passed becomes a scholar automatically
+   for the scholarship chosen in the exam application, if qualified, a slot is free and no other scholarship is active. */
+async function autoScholar(uid) {
+  const A = S.apps.find(x => x.id === uid); if (!A || A.result?.status !== "passed" || !A.result.published || A.docsForfeited) return;
+  const f = A.exam.form || {}, s = f.schoId ? S.schos.find(x => x.id === f.schoId) : null; if (!s) return;
+  if (S.sapps.some(y => y.uid === uid && y.status !== "rejected")) return;
+  const form = { gwa: +f.gwa, income: +f.income || 0, course: f.course || "", school: f.school || "", coverage: coverage(s, f.gwa) };
+  const miss = meets(s, form), taken = S.sapps.filter(y => y.schoId === s.id && y.status === "approved").length, full = !!s.slots && taken >= s.slots;
+  const scholar = !miss.length && !full, now = serverTimestamp(), batch = writeBatch(db);
+  const msg = scholar ? `Your documents are verified. You qualified for ${s.name} (${coverText(form.coverage)}), so you are now a scholar.`
+    : miss.length ? `Your documents are verified, but you did not meet the requirements for ${s.name} (${miss.join("; ")}).` : `Your documents are verified, but all slots for ${s.name} are filled.`;
+  if (scholar) {
+    batch.set(doc(db, "scholarshipApps", `${uid}_${s.id}`), { uid, schoId: s.id, schoName: s.name, name: A.name, email: A.email, form, status: "approved", reason: "", auto: true, reviewedBy: "Automatic (documents verified)", createdAt: now, history: [entry("system", `Automatically approved for ${s.name} after the documents were verified`)] });
+    batch.update(doc(db, "scholarships", s.id), { filled: taken + 1 });
+    stageAudit(batch, { action: "scholarship_app.auto_approved", targetType: "scholarshipApp", targetId: `${uid}_${s.id}`, summary: `${A.name}: auto-approved for ${s.name}`.slice(0, 300), after: form, role: "admin" });
+  }
+  batch.set(doc(collection(db, "notifications")), { uid, text: msg, ts: now });
+  try { await batch.commit(); mailIt(A.email, msg); } catch (er) { console.error(er); toast("Document saved, but the automatic scholarship step failed: " + (er.code || er.message)); }
+}
+
+/* Missed document deadline: the slot is forfeited automatically (checked whenever an admin opens the portal). */
+let swept = false;
+async function sweepOverdue() {
+  if (swept) return; swept = true;
+  const now = new Date();
+  const due = S.apps.filter(a => a.result?.status === "passed" && a.result.published && !a.docsForfeited && a.docsDueAt?.toDate && a.docsDueAt.toDate() < now
+    && dstat(a.id).filter(d => ["submitted", "approved"].includes(d.status)).length < need()).slice(0, 150);
+  if (!due.length) return;
+  const batch = writeBatch(db), ts = serverTimestamp(), msgs = [];
+  due.forEach(a => {
+    const msg = `You missed the deadline for submitting your documents (${a.docsDue}), so your scholarship slot was forfeited. Please contact the scholarship office if you need help.`;
+    msgs.push([a.email, msg]);
+    batch.update(doc(db, "applications", a.id), { docsForfeited: true, history: arrayUnion(entry("system", "Document deadline missed. Slot forfeited")) });
+    batch.set(doc(collection(db, "notifications")), { uid: a.id, text: msg, ts });
+    stageAudit(batch, { action: "documents.forfeited", targetType: "application", targetId: a.id, summary: `${a.name}: missed document deadline ${a.docsDue}`.slice(0, 300), role: "admin" });
+  });
+  await batch.commit();
+  msgs.forEach(([to, m]) => mailIt(to, m));
+  await load(); toast(`${due.length} applicant${due.length === 1 ? "" : "s"} missed the document deadline and were forfeited.`);
+}
+
+/* CSV downloads for exam day */
+function dl(name, rows) {
+  const q = v => `"${String(v ?? "").replace(/"/g, '""')}"`, el = document.createElement("a");
+  el.href = URL.createObjectURL(new Blob(["\ufeff" + rows.map(r => r.map(q).join(",")).join("\n")], { type: "text/csv" }));
+  el.download = `avenza-${name}-${todayIso()}.csv`; el.click(); URL.revokeObjectURL(el.href);
+}
+function exportSched() {
+  const L = S.apps.filter(a => a.exam.status !== "rejected" && schedOf(a).date).sort((x, y) => (schedOf(x).date + schedOf(x).time).localeCompare(schedOf(y).date + schedOf(y).time));
+  dl("exam-schedule", [["Date", "Time", "Location", "Student", "Email", "Application ID", "Status"], ...L.map(a => { const s = schedOf(a); return [s.date, s.time, s.loc, a.name, a.email, a.appId, s.confirmed ? "Scheduled" : "Pending approval"]; })]);
+  aud("schedule.exported", "application", "csv", `Exported ${L.length} exam schedules`);
+}
+function exportResults() {
+  const L = S.apps.filter(a => a.exam.status === "approved");
+  dl("exam-results", [["Student", "Email", "Application ID", "School", "Course", "GWA", "Exam date", "Time", "Location", "Result", "Published"], ...L.map(a => { const s = schedOf(a), f = a.exam.form || {}; return [a.name, a.email, a.appId, f.school, f.course, f.gwa, s.date, s.time, s.loc, resStat(a), a.result.published ? "Yes" : "No"]; })]);
+  aud("results.exported", "application", "csv", `Exported ${L.length} exam results`);
+}
+
 /* Write a change, log it in history, notify the student. Only reports success if the write worked. */
 async function act(id, changes, log, note) {
   try {
@@ -368,6 +484,7 @@ async function docAct(id, status, reason, note) {
     mailIt((S.apps.find(a => a.id === d.uid) || {}).email, msg);
     await updateDoc(doc(db, "applications", d.uid), { history: arrayUnion(entry(S.u.email, `${d.name}: ${status}`)) });
     aud("document." + status, "document", id, `${d.name}: ${status}`, { reason });
+    if (status === "approved" && S.docs.filter(x => x.uid === d.uid && x.status === "approved" && x.id !== id).length + 1 >= need()) await autoScholar(d.uid);
     await load(); toast("Saved.");
   } catch (e) { console.error(e); toast("Failed: " + (e.code || e.message)); }
 }
@@ -375,6 +492,7 @@ async function docAct(id, status, reason, note) {
 async function sAct(x, status, reason) {
   try {
     await updateDoc(doc(db, "scholarshipApps", x.id), { status, reason, reviewedBy: S.u.email, history: arrayUnion(entry(S.u.email, `Scholarship application ${status}`)) });
+    if (status === "approved" || x.status === "approved") { const s = S.schos.find(y => y.id === x.schoId); if (s) await updateDoc(doc(db, "scholarships", s.id), { filled: S.sapps.filter(y => y.schoId === s.id && (y.id === x.id ? status : y.status) === "approved").length }); }
     const msg = `Your application for ${x.schoName} was ${status}.` + (reason ? " Reason: " + reason : "");
     await addDoc(collection(db, "notifications"), { uid: x.uid, text: msg, ts: serverTimestamp() });
     mailIt(x.email, msg);
@@ -407,16 +525,71 @@ document.addEventListener("click", async e => {
   const b = e.target.closest("[data-a]"); if (!b) return;
   const id = b.dataset.id, A = S.apps.find(x => x.id === id), k = b.dataset.a;
   if (k === "dview") { docUser = id; render(); scrollTo(0, 0); return; }
+  if (k === "ddl") {
+    const r = await ask("Document deadline · " + A.name, [{ k: "due", label: "Deadline for submitting documents", type: "date", v: A.docsDue || "", req: 1 }], "Save");
+    if (r) act(id, { docsDue: r.due, docsDueAt: dueAt(r.due), docsForfeited: false }, "Document deadline set to " + r.due, `The deadline to submit your documents is ${r.due}.`);
+    return;
+  }
   if (k === "dback") { docUser = null; render(); return; }
   if (k === "enrview") { reviewEnroll(id); return; }
   if (k === "payout") { sendPayout(id); return; }
   if (k === "paycsv") { exportPayouts(); return; }
+  if (k === "schedcsv") { exportSched(); return; }
+  if (k === "rescsv") { exportResults(); return; }
+  if (k === "recount") {
+    const diffs = S.schos.map(s => [s, S.sapps.filter(y => y.schoId === s.id && y.status === "approved").length]).filter(([s, n]) => (+s.filled || 0) !== n);
+    if (!diffs.length) { toast("Slot counts are already correct."); return; }
+    if (!await ask("Recount slots?", [], "Yes, fix", `<p class="note">The count is set to the number of approved scholars.</p><ul class="plain">${diffs.map(([s, n]) => `<li>${esc(s.name)}: ${+s.filled || 0} → ${n}</li>`).join("")}</ul>`)) return;
+    const batch = writeBatch(db); diffs.forEach(([s, n]) => batch.update(doc(db, "scholarships", s.id), { filled: n }));
+    stageAudit(batch, { action: "scholarships.recounted", targetType: "scholarship", targetId: "all", summary: `Recounted slots for ${diffs.length} scholarships`, role: "admin" });
+    try { await batch.commit(); await load(); toast("Slot counts fixed."); } catch (er) { console.error(er); toast("Failed: " + (er.code || er.message)); }
+    return;
+  }
+  if (k === "srevoke") {
+    const x = S.sapps.find(v => v.id === id); if (!x || x.status !== "approved") return;
+    const r = await ask("Revoke scholarship · " + x.name, [{ k: "r", label: "Reason (required)", area: 1, req: 1 }], "Continue");
+    if (r && await ask("Are you sure you want to revoke this scholarship?", [], "Yes, revoke", `<p class="note warn">${esc(x.name)} is removed as a scholar, the slot is returned and the student is notified.</p>`)) sAct(x, "rejected", "Scholarship revoked: " + r.r.trim());
+    return;
+  }
+  if (k === "rsok" || k === "rsno") {
+    const q = A?.reschedule; if (q?.status !== "pending") return;
+    if (k === "rsno") {
+      const r = await ask("Decline reschedule", [{ k: "r", label: "Reason (required)", area: 1, req: 1 }], "Decline");
+      if (r) act(id, { "reschedule.status": "declined", "reschedule.decision": r.r.trim() }, "Reschedule declined", "Your reschedule request was declined. Reason: " + r.r.trim());
+      return;
+    }
+    if (wkend(q.examDate)) { toast("The requested date is a weekend. Decline it."); return; }
+    const cur = schedOf(A), nxt = { date: q.examDate, time: q.examTime, loc: q.examLocation }, used = (S.slots || {})[slotKey(nxt.date, nxt.time, nxt.loc)]?.count || 0;
+    if (!await ask("Approve reschedule?", [], "Yes, move", `<p class="note">${esc(A.name)}: ${esc(cur.date)} ${esc(cur.time)} → <b>${esc(nxt.date)} ${esc(nxt.time)}</b>, ${esc(nxt.loc)}.</p>${used >= SLOT_CAP ? `<p class="note warn">That slot already has ${SLOT_CAP} students.</p>` : ""}`)) return;
+    const batch = writeBatch(db), msg = `Your reschedule request was approved. Your new exam is on ${nxt.date} at ${nxt.time}, ${nxt.loc}.`;
+    if (A.seat) stageSeat(batch, cur, -1);
+    stageSeat(batch, nxt, 1);
+    batch.update(doc(db, "applications", id), { schedule: { ...(A.schedule || {}), date: nxt.date, time: nxt.time, location: nxt.loc, published: true }, "reschedule.status": "approved", reschedCount: (A.reschedCount || 0) + 1, seat: true, history: arrayUnion(entry(S.u.email, `Reschedule approved: ${nxt.date} ${nxt.time}, ${nxt.loc}`)) });
+    batch.set(doc(collection(db, "notifications")), { uid: id, text: msg, ts: serverTimestamp() });
+    stageAudit(batch, { action: "exam_schedule.rescheduled", targetType: "application", targetId: id, summary: `${A.name}: ${cur.date} ${cur.time} to ${nxt.date} ${nxt.time}`.slice(0, 300), before: cur, after: nxt, role: "admin" });
+    try { await batch.commit(); mailIt(A.email, msg); await load(); toast("Schedule moved."); } catch (er) { console.error(er); toast("Failed: " + (er.code || er.message) + ". Nothing was changed."); }
+    return;
+  }
   if (k === "chgview") { reviewChange(id); return; }
   if (k === "auditcsv") { exportAudit(); return; }
-  if (k === "approve" && await ask("Are you sure you want to approve this application?", [], "Yes, approve")) act(id, { "exam.status": "approved", "exam.reason": "" }, "Exam application approved", "Your examination application was approved. Your schedule will be posted soon.");
-  if (k === "reject") { const r = await ask("Reject application", [{ k: "r", label: "Reason (required)", area: 1, req: 1 }], "Continue"); if (r && await ask("Are you sure you want to reject this application?", [], "Yes, reject", `<p class="note warn">The student will see: ${esc(r.r.trim())}</p>`)) act(id, { "exam.status": "rejected", "exam.reason": r.r.trim() }, "Exam application rejected", "Your examination application was rejected. Reason: " + r.r.trim()); }
-  if (k === "sched") { const v = A.schedule || {}, r = await ask("Exam schedule · " + A.name, [{ k: "date", label: "Date", type: "date", v: v.date, req: 1 }, { k: "time", label: "Time", type: "time", v: v.time, req: 1 }, { k: "location", label: "Location / meeting link", v: v.location, req: 1 }, { k: "notes", label: "Instructions", area: 1, v: v.notes }], "Review"); if (r && await ask(A.schedule ? "Are you sure you want to change the exam schedule?" : "Are you sure you want to publish the exam schedule?", [], "Yes, publish", `<p class="note">${esc(A.name)} will be notified.</p><dl class="sum"><dt>Date</dt><dd>${esc(r.date)}</dd><dt>Time</dt><dd>${esc(r.time)}</dd><dt>Location</dt><dd>${esc(r.location)}</dd></dl>`)) act(id, { schedule: { ...r, published: true } }, A.schedule ? "Exam schedule changed" : "Exam schedule published", A.schedule ? "Your exam schedule was changed. Check Application Status." : "Your exam schedule is published. Check Application Status."); }
-  if ((k === "pass" || k === "fail") && await ask(`Are you sure you want to record ${k === "pass" ? "PASS" : "FAIL"} for ${A.name}?`, [], "Yes, record", `<p class="note">It stays hidden from the student until you publish it.</p>`)) act(id, { "result.status": k === "pass" ? "passed" : "failed" }, "Result recorded: " + (k === "pass" ? "passed" : "failed"));
+  if (k === "approve") {
+    const f = A.exam.form || {};
+    if (f.examDate) {
+      if (wkend(f.examDate)) { toast("The chosen date is a weekend. Reject it and ask the student to pick a weekday."); return; }
+      let loc = String(f.examLocation || "").trim();
+      const r = await ask("Approve application", loc ? [] : [{ k: "location", label: "Exam location (the student did not choose one)", req: 1 }], "Approve", `<p class="note">${esc(A.name)} chose <b>${esc(f.examDate)} · ${esc(f.examTime)}</b>${loc ? " at <b>" + esc(loc) + "</b>" : ""}. Approving confirms this schedule and notifies the student.</p>`);
+      if (r) { if (!loc) loc = r.location.trim(); act(id, { "exam.status": "approved", "exam.reason": "", schedule: { date: f.examDate, time: f.examTime, location: loc, notes: "", published: true } }, `Exam application approved. Schedule ${f.examDate} ${f.examTime}, ${loc}`, `Your examination application was approved. Your exam is on ${f.examDate} at ${f.examTime}, ${loc}.`); }
+    } else if (await ask("Are you sure you want to approve this application?", [], "Yes, approve")) act(id, { "exam.status": "approved", "exam.reason": "" }, "Exam application approved", "Your examination application was approved. Your schedule will be posted soon.");
+  }
+  if (k === "reject") { const r = await ask("Reject application", [{ k: "r", label: "Reason (required)", area: 1, req: 1 }], "Continue"); if (r && await ask("Are you sure you want to reject this application?", [], "Yes, reject", `<p class="note warn">The student will see: ${esc(r.r.trim())}</p>`)) { await releaseSeatOf(A); act(id, { "exam.status": "rejected", "exam.reason": r.r.trim(), seat: false }, "Exam application rejected", "Your examination application was rejected. Reason: " + r.r.trim()); } }
+  if (k === "sched") { const v = A.schedule || {}, r = await ask("Exam schedule · " + A.name, [{ k: "date", label: "Date", type: "date", v: v.date, req: 1 }, { k: "time", label: "Time", type: "time", v: v.time, req: 1 }, { k: "location", label: "Location / meeting link", v: v.location, req: 1 }, { k: "notes", label: "Instructions", area: 1, v: v.notes }], "Review"); if (r && wkend(r.date)) { toast("The exam is not held on Saturday or Sunday."); return; } if (r && await ask(A.schedule ? "Are you sure you want to change the exam schedule?" : "Are you sure you want to publish the exam schedule?", [], "Yes, publish", `<p class="note">${esc(A.name)} will be notified.</p><dl class="sum"><dt>Date</dt><dd>${esc(r.date)}</dd><dt>Time</dt><dd>${esc(r.time)}</dd><dt>Location</dt><dd>${esc(r.location)}</dd></dl>`)) { if (A.schedule && slotKey(A.schedule.date, A.schedule.time, A.schedule.location) !== slotKey(r.date, r.time, r.location)) await moveSeat(A, { date: r.date, time: r.time, loc: r.location }); act(id, { schedule: { ...r, published: true }, ...(A.schedule ? { seat: true } : {}) }, A.schedule ? "Exam schedule changed" : "Exam schedule published", A.schedule ? "Your exam schedule was changed. Check Application Status." : "Your exam schedule is published. Check Application Status."); } }
+  if (k === "pass" || k === "fail") {
+    const pass = k === "pass", def = new Date(Date.now() + (+S.set.docDays || 7) * 864e5).toISOString().slice(0, 10);
+    const r = await ask(`Record ${pass ? "PASS" : "FAIL"} for ${A.name}?`, pass ? [{ k: "due", label: "Deadline for submitting documents", type: "date", v: def, req: 1 }] : [], "Yes, record", `<p class="note warn">The result is published right away and the student is notified.${pass ? " The student can then upload documents until the deadline." : ""}</p>`);
+    if (!r) return;
+    if (pass && r.due < todayIso()) { toast("The deadline cannot be in the past."); return; }
+    recordResult(A, pass ? "passed" : "failed", r.due);
+  }
   if (k === "pubres" && await ask("Are you sure you want to publish the result for " + A.name + "?", [], "Yes, publish", `<p class="note warn">The student is notified and can see it right away.</p>`)) act(id, { "result.published": true }, "Exam result published", A.result.status === "passed" ? "Your exam result is out: you passed. Document submission is now open." : "Your exam result is out. Check Application Status.");
   if (k === "dok" && await ask("Are you sure you want to approve this document?", [], "Yes, approve")) docAct(id, "approved", "", "Document approved: {n}.");
   if (k === "dfix") { const r = await ask("Request correction", [{ k: "r", label: "Reason (required)", area: 1, req: 1 }], "Continue"); if (r && await ask("Are you sure you want to request a correction?", [], "Yes, send", `<p class="note warn">The student will see: ${esc(r.r.trim())}</p>`)) docAct(id, "correction", r.r.trim(), "Correction requested for {n}."); }
@@ -459,6 +632,7 @@ document.addEventListener("click", async e => {
   if (k === "sok") {
     const x = S.sapps.find(y => y.id === id), s = S.schos.find(y => y.id === x.schoId);
     const full = s?.slots && S.sapps.filter(y => y.schoId === x.schoId && y.status === "approved").length >= s.slots;
+    if (full) { toast("All " + s.slots + " slots are filled. No more approvals."); return; }
     const miss = s ? meets(s, x.form) : [];
     const warn = `<p class="note good">Coverage: ${esc(coverText(x.form.coverage ?? (s ? coverage(s, x.form.gwa) : 0)))}</p>` + (full ? `<p class="note">All ${s.slots} slots are already filled.</p>` : "") + (miss.length ? `<p class="note">Does not meet: ${esc(miss.join("; "))}.</p>` : "");
     if (await ask("Are you sure you want to approve " + x.name + " for " + x.schoName + "?", [], "Yes, approve", warn)) sAct(x, "approved", "");
